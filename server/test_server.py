@@ -1,0 +1,194 @@
+import importlib
+import json
+import os
+import tempfile
+import threading
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from pathlib import Path
+
+import server
+
+class FamilyChatTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        server.DB=Path(self.tmp.name)/"chat.sqlite"
+        server.LIMITS.clear()
+        server.init()
+        self.http=server.Server(("127.0.0.1",0),server.Handler)
+        self.thread=threading.Thread(target=self.http.serve_forever,daemon=True)
+        self.thread.start()
+        self.url="http://127.0.0.1:"+str(self.http.server_port)
+    def tearDown(self):
+        self.http.shutdown(); self.http.server_close(); self.thread.join(); self.tmp.cleanup()
+    def call(self,path,data=None,token=None):
+        headers={}
+        if token: headers["Authorization"]="Bearer "+token
+        if data is not None: headers["Content-Type"]="application/json"
+        req=Request(self.url+path,data=None if data is None else json.dumps(data).encode(),headers=headers)
+        try:
+            with urlopen(req,timeout=30) as r: return r.status,json.load(r)
+        except HTTPError as e: return e.code,json.load(e)
+    def account(self,mail,name):
+        with server.db() as c:
+            c.execute("INSERT INTO invites VALUES(?,?,?)",(mail,server.digest("invitation-secret"),server.now()+3600))
+        status,r=self.call("/v1/register",{"email":mail,"name":name,"password":"test-password-123","invite":"invitation-secret"})
+        self.assertEqual(status,200)
+        return r["uid"],r["token"]
+    def test_private_messages_and_receipts(self):
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        c,tc=self.account("c@example.com","C")
+        self.assertEqual(self.call("/v1/people")[0],401)
+        self.assertEqual(self.call("/v1/register",{"email":"other@example.com","password":"test-password-123","name":"Other","invite":"wrong"})[0],403)
+        payload={"target":b,"body":"private","important":True,"client_id":"test-message-001"}
+        status,r=self.call("/v1/send",payload,ta)
+        self.assertEqual(status,200); mid=r["id"]
+        self.assertEqual(self.call("/v1/send",payload,ta)[1]["id"],mid)
+        self.assertEqual(self.call("/v1/history",{"target":a},tc)[1]["messages"],[])
+        self.assertEqual(self.call("/v1/history",{"target":b},tc)[1]["messages"],[])
+        self.assertEqual(self.call("/v1/events?after=0",token=tb)[1]["events"][0]["id"],mid)
+        self.assertEqual(self.call("/v1/ack",{"ids":[mid],"seen":True},tc)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["messages"][0]["seen"],0)
+        self.assertEqual(self.call("/v1/ack",{"ids":[mid],"seen":True},tb)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["messages"][0]["seen"],1)
+        self.assertEqual(self.call("/v1/send",{"target":a,"body":"ok","reply":mid,"client_id":"test-message-002"},tc)[0],403)
+        self.assertEqual(self.call("/v1/send",{"target":a,"body":"ok","reply":mid,"client_id":"test-message-003"},tb)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["messages"][0]["replied"],1)
+        self.assertEqual(self.call("/v1/logout",{},tb)[0],200)
+        self.assertEqual(self.call("/v1/people",token=tb)[0],401)
+
+    def test_pending_reply_requires_actual_send(self):
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        c,tc=self.account("c@example.com","C")
+        def send(token,target,client,urgent=False):
+            status,data=self.call("/v1/send",{"target":target,"body":"Mensagem","client_id":client,"important":urgent},token)
+            self.assertEqual(status,200)
+            return data["id"]
+        def pending(token):
+            status,data=self.call("/v1/pending-replies",token=token)
+            self.assertEqual(status,200)
+            return [row["id"] for row in data["pending"]]
+        direct=send(ta,b,"request-direct-01",True)
+        group=send(ta,0,"request-group-01",True)
+        self.assertEqual(pending(tb),[group,direct])
+        self.assertEqual(pending(tc),[group])
+        self.assertEqual(self.call("/v1/pending-replies")[0],401)
+        self.call("/v1/ack",{"ids":[direct,group],"seen":True},tb)
+        self.assertEqual(pending(tb),[group,direct])
+        send(tb,c,"reply-other-chat")
+        self.assertEqual(pending(tb),[group,direct])
+        send(tb,a,"reply-direct-01")
+        self.assertEqual(pending(tb),[group])
+        self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["messages"][0]["replied"],1)
+        send(tb,0,"reply-group-01")
+        self.assertEqual(pending(tb),[])
+        self.assertEqual(pending(tc),[group])
+        with server.db() as db: db.execute("UPDATE messages SET created=? WHERE id=?",(server.now()-86401,group))
+        self.assertEqual(pending(tc),[])
+
+    def test_admin_invites_and_members(self):
+        with server.db() as c:
+            initial=server.make_invite(c,"owner@example.com","Responsável",admin=True)
+        def register(mail,code):
+            return self.call("/v1/register",{"email":mail,"name":"Pessoa","password":"test-password-123","invite":code})
+        status,owner=register("owner@example.com",initial["code"])
+        self.assertEqual(status,200)
+        admin=owner["token"]
+        _,member=self.account("member@example.com","Member")
+        self.assertEqual(self.call("/v1/me",token=admin)[1]["admin"],True)
+        self.assertEqual(self.call("/v1/me",token=member)[1]["admin"],False)
+        self.assertEqual(self.call("/v1/admin/family",token=member)[0],403)
+        form={"email":"child@example.com","name":"Filho"}
+        self.assertEqual(self.call("/v1/admin/invite",form,member)[0],403)
+        self.assertEqual(self.call("/v1/admin/family")[0],401)
+        status,first=self.call("/v1/admin/invite",form,admin)
+        self.assertEqual(status,200)
+        listed=self.call("/v1/admin/family",token=admin)[1]["invites"][0]
+        self.assertEqual(listed["name"],"Filho")
+        self.assertNotIn("digest",listed)
+        self.assertNotIn("code",listed)
+        self.assertEqual(register("other@example.com",first["code"])[0],403)
+        status,renewed=self.call("/v1/admin/invite",form,admin)
+        self.assertEqual(status,200)
+        self.assertNotEqual(first["code"],renewed["code"])
+        self.assertEqual(register("child@example.com",first["code"])[0],403)
+        self.assertEqual(self.call("/v1/admin/cancel",{"email":form["email"]},admin)[0],200)
+        self.assertEqual(register("child@example.com",renewed["code"])[0],403)
+        _,final=self.call("/v1/admin/invite",form,admin)
+        status,child=register("child@example.com",final["code"])
+        self.assertEqual(status,200)
+        self.assertEqual(self.call("/v1/me",token=child["token"])[1]["admin"],False)
+        self.assertEqual(register("child@example.com",final["code"])[0],403)
+        self.assertEqual(self.call("/v1/admin/invite",form,admin)[0],409)
+        self.assertEqual(self.call("/v1/admin/member",{"id":owner["uid"],"disabled":True},admin)[0],403)
+        self.assertEqual(self.call("/v1/admin/member",{"id":child["uid"],"disabled":True},member)[0],403)
+        self.assertEqual(self.call("/v1/admin/member",{"id":child["uid"],"disabled":True},admin)[0],200)
+        self.assertEqual(self.call("/v1/people",token=child["token"])[0],401)
+        self.assertEqual(self.call("/v1/login",{"email":form["email"],"password":"test-password-123"})[0],401)
+        self.assertNotIn(child["uid"],[p["id"] for p in self.call("/v1/people",token=admin)[1]["people"]])
+        self.assertEqual(self.call("/v1/admin/member",{"id":child["uid"],"disabled":False},admin)[0],200)
+        self.assertEqual(self.call("/v1/login",{"email":form["email"],"password":"test-password-123"})[0],200)
+
+    def test_private_media(self):
+        import base64
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        c,tc=self.account("c@example.com","C")
+        jpeg=b"\xff\xd8\xfftest\xff\xd9"
+        encoded=base64.b64encode(jpeg).decode()
+        payload={"target":b,"body":"mídia","client_id":"media-message-001","media_kind":"image","media":encoded}
+        status,r=self.call("/v1/send",payload,ta)
+        self.assertEqual(status,200)
+        mid=r["id"]
+        self.assertEqual(self.call("/v1/send",payload,ta)[1]["id"],mid)
+        self.assertEqual(self.call("/v1/history",{"target":a},tb)[1]["messages"][0]["media_kind"],"image")
+        self.assertEqual(self.call("/v1/media",{"id":mid},tb)[1]["data"],encoded)
+        self.assertEqual(self.call("/v1/media",{"id":mid},ta)[0],200)
+        self.assertEqual(self.call("/v1/media",{"id":mid},tc)[0],404)
+        self.assertEqual(self.call("/v1/media",{"id":mid})[0],401)
+        self.assertEqual(self.call("/v1/send",dict(payload,client_id="media-invalid-001",media="invalid"),ta)[0],400)
+        audio=base64.b64encode(b"\x00\x00\x00\x18ftypM4A test").decode()
+        status,r=self.call("/v1/send",dict(payload,client_id="media-audio-001",media_kind="audio",media=audio),ta)
+        self.assertEqual(status,200)
+        self.assertEqual(self.call("/v1/media",{"id":r["id"]},tb)[1]["kind"],"audio")
+        self.assertEqual(self.call("/v1/send",dict(payload,client_id="media-large-001",media=base64.b64encode(b"x"*1048577).decode()),ta)[0],413)
+
+    def test_conversation_list(self):
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        c,tc=self.account("c@example.com","C")
+        def listing(token):
+            status,body=self.call("/v1/conversations",token=token)
+            self.assertEqual(status,200)
+            return body["conversations"]
+        self.assertEqual(self.call("/v1/conversations")[0],401)
+        self.assertEqual([r["id"] for r in listing(ta)],[0,b,c])
+        status,msg=self.call("/v1/send",{"target":b,"body":"private","client_id":"conversation-001"},ta)
+        self.assertEqual(status,200)
+        rows=listing(tb)
+        self.assertEqual(rows[0]["id"],a)
+        self.assertEqual(rows[0]["last"]["body"],"private")
+        self.assertEqual(rows[0]["unread"],1)
+        self.assertTrue(all(r["last"] is None for r in listing(tc)))
+        self.call("/v1/ack",{"ids":[msg["id"]],"seen":True},tb)
+        self.assertEqual(listing(tb)[0]["unread"],0)
+        self.assertEqual(self.call("/v1/send",{"target":0,"body":"Group","client_id":"conversation-002"},ta)[0],200)
+        self.assertEqual(listing(tb)[0]["id"],0)
+        self.assertEqual(listing(tb)[0]["unread"],1)
+        d,td=self.account("d@example.com","D")
+        self.assertTrue(all(r["last"] is None for r in listing(td)))
+
+    def test_group_and_login(self):
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        self.assertEqual(self.call("/v1/login",{"email":"a@example.com","password":"wrong"})[0],401)
+        self.assertEqual(self.call("/v1/login",{"email":"a@example.com","password":"test-password-123"})[0],200)
+        self.assertEqual(self.call("/v1/send",{"target":0,"body":"Family","client_id":"group-message-001"},ta)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":0},tb)[1]["messages"][0]["body"],"Family")
+        c,tc=self.account("c@example.com","C")
+        self.assertEqual(self.call("/v1/history",{"target":0},tc)[1]["messages"],[])
+
+if __name__=="__main__": unittest.main()

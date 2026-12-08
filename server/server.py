@@ -1,0 +1,424 @@
+"""FamilyChat: private, invitation-only chat API. Run behind a TLS reverse proxy."""
+import argparse
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+from collections import defaultdict
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit, parse_qs
+
+DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
+APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
+LIMITS = {}
+LOCK = threading.Lock()
+WAKE = threading.Condition()
+EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+\Z")
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, password TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS invites(email TEXT PRIMARY KEY, digest TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS invite_details(email TEXT PRIMARY KEY REFERENCES invites(email) ON DELETE CASCADE, name TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS administrators(uid INTEGER PRIMARY KEY REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS admin_bootstrap(email TEXT PRIMARY KEY REFERENCES invites(email) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS disabled_accounts(uid INTEGER PRIMARY KEY REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY, uid INTEGER NOT NULL REFERENCES accounts(id), expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL REFERENCES accounts(id), target INTEGER NOT NULL, body TEXT NOT NULL, important INTEGER NOT NULL, reply INTEGER REFERENCES messages(id), created INTEGER NOT NULL, client_id TEXT NOT NULL, UNIQUE(sender,client_id));
+CREATE TABLE IF NOT EXISTS receipts(mid INTEGER REFERENCES messages(id), uid INTEGER REFERENCES accounts(id), delivered INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0, replied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(mid,uid));
+CREATE TABLE IF NOT EXISTS attachments(mid INTEGER PRIMARY KEY REFERENCES messages(id), kind TEXT NOT NULL CHECK(kind IN ('image','audio')), content BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS message_target ON messages(target,id);
+CREATE INDEX IF NOT EXISTS receipt_user ON receipts(uid,mid);
+"""
+def now(): return int(time.time())
+def digest(value): return hashlib.sha256(value.encode()).hexdigest()
+def password_hash(value, salt=None):
+    salt = salt or secrets.token_hex(16)
+    return salt + ":" + hashlib.scrypt(value.encode(), salt=bytes.fromhex(salt), n=16384, r=8, p=1, dklen=32).hex()
+@contextmanager
+def db():
+    DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB, timeout=10)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    try:
+        with conn: yield conn
+    finally: conn.close()
+def init():
+    if not hasattr(hashlib, 'scrypt'):
+        raise RuntimeError('Python com suporte a hashlib.scrypt obrigatório')
+    os.umask(0o077)
+    with db() as c:
+        c.execute("PRAGMA journal_mode=WAL")
+        c.executescript(SCHEMA)
+def allow(key, maximum, window):
+    t=time.monotonic()
+    with LOCK:
+        if len(LIMITS)>4096:
+            for k,v in list(LIMITS.items()):
+                if not v or t-v[-1]>3600: LIMITS.pop(k,None)
+            if len(LIMITS)>4096 and key not in LIMITS: return False
+        old=[v for v in LIMITS.get(key,[]) if t-v<window]
+        if len(old)>=maximum: return False
+        LIMITS[key]=old+[t]
+        return True
+def email(value):
+    if not isinstance(value,str): raise Problem(400,"E-mail inválido")
+    value=value.strip().lower()
+    if len(value)>254 or not EMAIL.fullmatch(value): raise Problem(400,"E-mail inválido")
+    return value
+def issue(c,uid):
+    token=secrets.token_urlsafe(32)
+    c.execute("DELETE FROM sessions WHERE expires<?",(now(),))
+    c.execute("INSERT INTO sessions VALUES(?,?,?)",(digest(token),uid,now()+30*86400))
+    return {"token":token,"uid":uid}
+def is_admin(c,uid):
+    return c.execute("SELECT 1 FROM administrators WHERE uid=?",(uid,)).fetchone() is not None
+def make_invite(c,mail,name="",admin=False):
+    require(c.execute("SELECT 1 FROM accounts WHERE email=?",(mail,)).fetchone() is None,409,"Conta já cadastrada")
+    require(admin or c.execute("SELECT 1 FROM admin_bootstrap WHERE email=?",(mail,)).fetchone() is None,409,"Convite reservado ao administrador")
+    code=secrets.token_urlsafe(24)
+    expires=now()+3*86400
+    c.execute("INSERT INTO invites(email,digest,expires) VALUES(?,?,?) ON CONFLICT(email) DO UPDATE SET digest=excluded.digest,expires=excluded.expires",(mail,digest(code),expires))
+    c.execute("INSERT INTO invite_details(email,name) VALUES(?,?) ON CONFLICT(email) DO UPDATE SET name=excluded.name",(mail,name))
+    if admin:
+        c.execute("INSERT OR IGNORE INTO admin_bootstrap(email) VALUES(?)",(mail,))
+    return {"email":mail,"name":name,"code":code,"expires":expires}
+class Problem(Exception):
+    def __init__(self,status,message): self.status=status; self.message=message
+def require(ok,status=400,message="Dados inválidos"):
+    if not ok: raise Problem(status,message)
+def integer(value, minimum=0):
+    require(type(value) is int and value>=minimum and value<2**63)
+    return value
+def message_rows(c,uid,target):
+    if target==0:
+        where="m.target=0 AND (m.sender=? OR r.uid=?)"
+        args=(uid,uid)
+    else:
+        where="((m.sender=? AND m.target=?) OR (m.sender=? AND m.target=?))"
+        args=(uid,target,target,uid)
+    rows=c.execute(f"""SELECT m.*,a.name AS sender_name,
+      (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
+      (SELECT COUNT(*) FROM receipts WHERE mid=m.id) AS recipients,
+      (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND delivered>0) AS delivered,
+      (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND seen>0) AS seen,
+      (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND replied>0) AS replied
+      FROM messages m JOIN accounts a ON a.id=m.sender LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
+      WHERE {where} ORDER BY m.id DESC LIMIT 100""",(uid,*args)).fetchall()
+    return [dict(r) for r in reversed(rows)]
+def conversations(c,uid):
+    contacts=[{"id":0,"name":"Família"}]+[dict(r) for r in c.execute("SELECT id,name FROM accounts WHERE id!=? AND id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY name",(uid,))]
+    for contact in contacts:
+        target=contact["id"]
+        if target==0:
+            where="m.target=0 AND (m.sender=? OR r.uid=?)"
+            args=(uid,uid)
+        else:
+            where="((m.sender=? AND m.target=?) OR (m.sender=? AND m.target=?))"
+            args=(uid,target,target,uid)
+        row=c.execute(f"""SELECT m.id,m.body,m.created,m.sender,a.name AS sender_name
+            FROM messages m JOIN accounts a ON a.id=m.sender
+            LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
+            WHERE {where} ORDER BY m.id DESC LIMIT 1""",(uid,*args)).fetchone()
+        unread=c.execute(f"""SELECT COUNT(*) FROM messages m JOIN receipts r ON r.mid=m.id AND r.uid=?
+            WHERE ({where}) AND r.seen=0""",(uid,*args)).fetchone()[0]
+        contact.update({"last":dict(row) if row else None,"unread":unread})
+    return sorted(contacts,key=lambda x:(-(x["last"]["id"] if x["last"] else 0),x["id"]!=0,x["name"].lower()))
+class Handler(BaseHTTPRequestHandler):
+    protocol_version="HTTP/1.0"
+    server_version="FamilyChat"
+    sys_version=""
+    def log_message(self,*args): pass  # Never log paths, bodies, emails or tokens.
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(35)
+    def send_json(self,status,payload):
+        content=json.dumps(payload,ensure_ascii=False,separators=(",",":")).encode()
+        self.send_response(status)
+        self.send_header("Content-Type","application/json; charset=utf-8")
+        self.send_header("Content-Length",str(len(content)))
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.end_headers()
+        self.wfile.write(content)
+    def download(self):
+        require(APK.is_file(),404,"Aplicativo ainda indisponível")
+        with APK.open("rb") as f:
+            self.send_response(200)
+            self.send_header("Content-Type","application/vnd.android.package-archive")
+            self.send_header("Content-Disposition",'attachment; filename="FamilyChat.apk"')
+            self.send_header("Content-Length",str(os.fstat(f.fileno()).st_size))
+            self.send_header("X-Content-Type-Options","nosniff")
+            self.send_header("Cache-Control","no-store")
+            self.end_headers()
+            while True:
+                chunk=f.read(65536)
+                if not chunk: break
+                self.wfile.write(chunk)
+    def landing(self):
+        content="""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>FamilyChat</title><style>body{font:16px system-ui,sans-serif;background:#f2f6f5;color:#16302b;margin:0;padding:32px}main{max-width:460px;margin:8vh auto;background:white;padding:32px;border-radius:20px}h1{color:#176b61}a{display:block;background:#176b61;color:white;padding:14px;border-radius:10px;text-align:center;text-decoration:none;font-weight:600}small{color:#45635b}</style>
+        <main><h1>FamilyChat</h1><p>Mensagens privadas para sua família.</p><a href="/download/familychat.apk">Baixar aplicativo Android</a><p>Android 8 ou superior. Para criar uma conta, solicite um convite ao responsável pela família.</p><small>Versão 0.11.0. Instalação direta, fora da Play Store.</small></main></html>""".encode()
+        self.send_response(200)
+        self.send_header("Content-Type","text/html; charset=utf-8")
+        self.send_header("Content-Length",str(len(content)))
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Cache-Control","no-store")
+        self.end_headers()
+        self.wfile.write(content)
+    def body(self,limit=16384):
+        require(self.headers.get("Content-Type","").split(";")[0]=="application/json",415,"Formato inválido")
+        try: size=int(self.headers.get("Content-Length","0"))
+        except ValueError: raise Problem(400,"Dados inválidos")
+        require(0<size<=limit,413,"Mensagem muito grande")
+        try: value=json.loads(self.rfile.read(size))
+        except (ValueError,UnicodeError): raise Problem(400,"JSON inválido")
+        require(isinstance(value,dict))
+        return value
+    def auth(self,c):
+        value=self.headers.get("Authorization","")
+        require(value.startswith("Bearer ") and len(value)<100,401,"Entre novamente")
+        row=c.execute("SELECT uid FROM sessions WHERE digest=? AND expires>? AND uid NOT IN (SELECT uid FROM disabled_accounts)",(digest(value[7:]),now())).fetchone()
+        require(row is not None,401,"Entre novamente")
+        return row["uid"]
+    def do_GET(self): self.handle_api("GET")
+    def do_POST(self): self.handle_api("POST")
+    def handle_api(self,method):
+        try:
+            path=urlsplit(self.path).path
+            if path=="/" and method=="GET": return self.landing()
+            if path=="/download/familychat.apk" and method=="GET": return self.download()
+            if path=="/health" and method=="GET":
+                with db() as c: c.execute("SELECT 1")
+                return self.send_json(200,{"status":"ok"})
+            if path in ("/v1/register","/v1/login") and method=="POST":
+                data=self.body()
+                mail=email(data.get("email"))
+                require(allow("auth-global",60,60) and allow("auth:"+mail,8,900),429,"Aguarde antes de tentar novamente")
+                pw=data.get("password")
+                require(isinstance(pw,str) and 1<=len(pw)<=128)
+                if path.endswith("register"):
+                    require(len(pw)>=10,400,"Use pelo menos 10 caracteres")
+                    name=data.get("name")
+                    code=data.get("invite")
+                    require(isinstance(name,str) and 1<=len(name.strip())<=50 and isinstance(code,str) and len(code)<=128)
+                    hashed=password_hash(pw)
+                    with db() as c:
+                        c.execute("BEGIN IMMEDIATE")
+                        row=c.execute("SELECT digest FROM invites WHERE email=? AND expires>?",(mail,now())).fetchone()
+                        require(row is not None and hmac.compare_digest(row["digest"],digest(code.strip())),403,"Convite inválido ou expirado")
+                        require(c.execute("SELECT id FROM accounts WHERE email=?",(mail,)).fetchone() is None,409,"Conta já cadastrada")
+                        uid=c.execute("INSERT INTO accounts(email,name,password) VALUES(?,?,?)",(mail,name.strip(),hashed)).lastrowid
+                        if c.execute("SELECT 1 FROM admin_bootstrap WHERE email=?",(mail,)).fetchone():
+                            c.execute("INSERT INTO administrators(uid) VALUES(?)",(uid,))
+                        c.execute("DELETE FROM invites WHERE email=?",(mail,))
+                        result=issue(c,uid)
+                else:
+                    with db() as c:
+                        row=c.execute("SELECT id,password FROM accounts WHERE email=? AND id NOT IN (SELECT uid FROM disabled_accounts)",(mail,)).fetchone()
+                        stored=row["password"] if row else "0"*32+":"+"0"*64
+                        actual=password_hash(pw,stored.split(":")[0])
+                        require(row is not None and hmac.compare_digest(stored,actual),401,"E-mail ou senha inválidos")
+                        result=issue(c,row["id"])
+                return self.send_json(200,result)
+            with db() as c:
+                uid=self.auth(c)
+            require(allow("api:"+str(uid),240,60),429,"Muitas solicitações")
+            if path=="/v1/events" and method=="GET":
+                # Deliver only events for this user; bounded long polling, no background tracking.
+                query=parse_qs(urlsplit(self.path).query)
+                try: after=int(query.get("after",["0"])[0])
+                except ValueError: raise Problem(400,"Cursor inválido")
+                require(0<=after<2**63)
+                deadline=time.monotonic()+22
+                while True:
+                    with db() as c:
+                        self.auth(c)
+                        rows=c.execute("""SELECT m.id,m.sender,m.target,m.body,m.important,a.name AS sender_name
+                            FROM receipts r JOIN messages m ON m.id=r.mid JOIN accounts a ON a.id=m.sender
+                            WHERE r.uid=? AND m.id>? ORDER BY m.id LIMIT 50""",(uid,after)).fetchall()
+                        if rows or time.monotonic()>=deadline:
+                            return self.send_json(200,{"events":[dict(r) for r in rows]})
+                    with WAKE: WAKE.wait(timeout=min(1,max(0,deadline-time.monotonic())))
+            data=self.body(1500000 if path=="/v1/send" else 16384) if method=="POST" else {}
+            with db() as c:
+                self.auth(c)
+                if path=="/v1/me" and method=="GET":
+                    result={"admin":is_admin(c,uid)}
+                elif path.startswith("/v1/admin/"):
+                    if method=="POST": c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    require(is_admin(c,uid),403,"Acesso exclusivo do administrador")
+                    if path=="/v1/admin/family" and method=="GET":
+                        result={"members":[dict(r) for r in c.execute("""SELECT a.id,a.name,a.email,
+                            EXISTS(SELECT 1 FROM administrators WHERE uid=a.id) AS admin,
+                            EXISTS(SELECT 1 FROM disabled_accounts WHERE uid=a.id) AS disabled
+                            FROM accounts a ORDER BY admin DESC,a.name""")],
+                            "invites":[dict(r) for r in c.execute("""SELECT i.email,i.expires,COALESCE(d.name,'') AS name
+                            FROM invites i LEFT JOIN invite_details d ON d.email=i.email
+                            WHERE i.email NOT IN (SELECT email FROM admin_bootstrap) ORDER BY i.expires DESC""")]}
+                    elif path=="/v1/admin/invite" and method=="POST":
+                        require(allow("invite:"+str(uid),20,3600),429,"Aguarde antes de criar novos convites")
+                        mail=email(data.get("email"))
+                        name=data.get("name")
+                        require(isinstance(name,str) and 1<=len(name.strip())<=50,400,"Informe o nome")
+                        result=make_invite(c,mail,name.strip())
+                    elif path=="/v1/admin/cancel" and method=="POST":
+                        mail=email(data.get("email"))
+                        require(c.execute("SELECT 1 FROM admin_bootstrap WHERE email=?",(mail,)).fetchone() is None,403)
+                        c.execute("DELETE FROM invites WHERE email=?",(mail,))
+                        result={"ok":True}
+                    elif path=="/v1/admin/member" and method=="POST":
+                        member=integer(data.get("id"),1)
+                        disabled=data.get("disabled")
+                        require(type(disabled) is bool)
+                        require(member!=uid and not is_admin(c,member),403,"Não é possível bloquear um administrador")
+                        require(c.execute("SELECT 1 FROM accounts WHERE id=?",(member,)).fetchone() is not None,404)
+                        if disabled:
+                            c.execute("INSERT OR IGNORE INTO disabled_accounts VALUES(?)",(member,))
+                            c.execute("DELETE FROM sessions WHERE uid=?",(member,))
+                        else: c.execute("DELETE FROM disabled_accounts WHERE uid=?",(member,))
+                        result={"ok":True}
+                    else: raise Problem(404,"Rota não encontrada")
+                elif path=="/v1/people" and method=="GET":
+                    result={"people":[dict(r) for r in c.execute("SELECT id,name FROM accounts WHERE id!=? AND id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY name",(uid,))]}
+                elif path=="/v1/conversations" and method=="GET":
+                    result={"conversations":conversations(c,uid)}
+                elif path=="/v1/pending-replies" and method=="GET":
+                    rows=c.execute("""SELECT m.id,m.sender,m.target,m.body,m.important,a.name AS sender_name
+                        FROM receipts r JOIN messages m ON m.id=r.mid JOIN accounts a ON a.id=m.sender
+                        WHERE r.uid=? AND r.replied=0 AND m.important=1 AND m.created>=?
+                        AND m.sender NOT IN (SELECT uid FROM disabled_accounts)
+                        AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.sender=r.uid AND s.id>m.id
+                            AND s.target=CASE WHEN m.target=0 THEN 0 ELSE m.sender END)
+                        ORDER BY m.id DESC LIMIT 50""",(uid,now()-86400)).fetchall()
+                    result={"pending":[dict(r) for r in rows]}
+                elif path=="/v1/media" and method=="POST":
+                    mid=integer(data.get("id"),1)
+                    row=c.execute("""SELECT a.kind,a.content FROM attachments a JOIN messages m ON m.id=a.mid
+                        WHERE a.mid=? AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts WHERE mid=m.id AND uid=?))""",(mid,uid,uid)).fetchone()
+                    require(row is not None,404,"Mídia indisponível")
+                    result={"kind":row["kind"],"data":base64.b64encode(row["content"]).decode("ascii")}
+                elif path=="/v1/history" and method=="POST":
+                    target=integer(data.get("target"))
+                    require(target!=uid)
+                    if target: require(c.execute("SELECT id FROM accounts WHERE id=?",(target,)).fetchone() is not None,404,"Contato não encontrado")
+                    result={"messages":message_rows(c,uid,target)}
+                elif path=="/v1/ack" and method=="POST":
+                    ids=data.get("ids")
+                    require(isinstance(ids,list) and len(ids)<=100)
+                    seen=data.get("seen",False)
+                    require(type(seen) is bool)
+                    for mid in ids:
+                        integer(mid,1)
+                        if seen: c.execute("UPDATE receipts SET delivered=MAX(delivered,?),seen=MAX(seen,?) WHERE uid=? AND mid=?",(now(),now(),uid,mid))
+                        else: c.execute("UPDATE receipts SET delivered=MAX(delivered,?) WHERE uid=? AND mid=?",(now(),uid,mid))
+                    result={"ok":True}
+                elif path=="/v1/send" and method=="POST":
+                    require(allow("send:"+str(uid),40,60),429,"Muitas mensagens")
+                    target=integer(data.get("target"))
+                    body=data.get("body")
+                    important=data.get("important",False)
+                    client=data.get("client_id")
+                    reply=data.get("reply")
+                    kind=data.get("media_kind")
+                    attachment=None
+                    if kind is not None:
+                        require(kind in ("image","audio") and isinstance(data.get("media"),str))
+                        try: attachment=base64.b64decode(data["media"],validate=True)
+                        except (ValueError,binascii.Error): raise Problem(400,"Mídia inválida")
+                        require(0<len(attachment)<=1048576,413,"Mídia excede 1 MB")
+                        require((kind=="image" and attachment.startswith(b"\xff\xd8\xff") and attachment.endswith(b"\xff\xd9")) or (kind=="audio" and len(attachment)>12 and attachment[4:8]==b"ftyp"),400,"Formato de mídia inválido")
+                        body="📷 Imagem" if kind=="image" else "🎤 Mensagem de voz"
+                    require(target!=uid and isinstance(body,str) and 1<=len(body.strip())<=4000 and type(important) is bool and isinstance(client,str) and 8<=len(client)<=64)
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    recipients=[r[0] for r in c.execute("SELECT id FROM accounts WHERE id!=? AND (?=0 OR id=?) AND id NOT IN (SELECT uid FROM disabled_accounts)",(uid,target,target))]
+                    require(bool(recipients),404,"Nenhum destinatário")
+                    if reply is not None:
+                        integer(reply,1)
+                        parent=c.execute("SELECT m.sender,m.target FROM messages m JOIN receipts r ON r.mid=m.id WHERE r.uid=? AND m.id=?",(uid,reply)).fetchone()
+                        require(parent is not None and (parent["target"]==0 and target==0 or parent["target"]==uid and target==parent["sender"]),403,"Resposta inválida")
+                    previous=c.execute("SELECT id FROM messages WHERE sender=? AND client_id=?",(uid,client)).fetchone()
+                    if previous: mid=previous["id"]
+                    else:
+                        if attachment is not None:
+                            used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
+                            require(used+len(attachment)<=128*1048576,413,"Armazenamento de mídias cheio")
+                        mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,?,?,?,?)",(uid,target,body.strip(),int(important),reply,now(),client)).lastrowid
+                        if attachment is not None: c.execute("INSERT INTO attachments VALUES(?,?,?)",(mid,kind,attachment))
+                        c.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)",[(mid,r) for r in recipients])
+                        if reply is not None: c.execute("UPDATE receipts SET replied=?,seen=?,delivered=? WHERE uid=? AND mid=?",(now(),now(),now(),uid,reply))
+                        c.execute("""UPDATE receipts SET replied=?,seen=MAX(seen,?),delivered=MAX(delivered,?)
+                            WHERE uid=? AND replied=0 AND mid IN
+                            (SELECT id FROM messages WHERE important=1 AND id<? AND
+                             ((target=0 AND ?=0) OR (target=? AND sender=?)))""",
+                            (now(),now(),now(),uid,mid,target,uid,target))
+                    result={"id":mid}
+                elif path=="/v1/logout" and method=="POST":
+                    c.execute("DELETE FROM sessions WHERE digest=?",(digest(self.headers["Authorization"][7:]),))
+                    result={"ok":True}
+                else: raise Problem(404,"Rota não encontrada")
+            if path=="/v1/send":
+                with WAKE: WAKE.notify_all()
+            self.send_json(200,result)
+        except Problem as e: self.send_json(e.status,{"error":e.message})
+        except (BrokenPipeError,ConnectionResetError,TimeoutError): pass
+        except Exception:
+            # Fail closed and never leak database details.
+            self.send_json(500,{"error":"Serviço indisponível"})
+class Server(ThreadingHTTPServer):
+    daemon_threads=True
+    slots=threading.BoundedSemaphore(32)
+    def process_request(self,request,address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try: super().process_request(request,address)
+        except BaseException:
+            self.slots.release()
+            raise
+    def process_request_thread(self,request,address):
+        try: super().process_request_thread(request,address)
+        finally: self.slots.release()
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("action",choices=["serve","invite","invite-admin","promote-admin","revoke","init"])
+    parser.add_argument("email",nargs="?")
+    parser.add_argument("--port",type=int,default=7861)
+    parser.add_argument("--host",default="127.0.0.1",choices=["127.0.0.1","0.0.0.0"])
+    args=parser.parse_args()
+    init()
+    if args.action=="serve":
+        Server((args.host,args.port),Handler).serve_forever()
+    elif args.action in ("invite","invite-admin"):
+        mail=email(args.email)
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            if args.action=="invite-admin" and (c.execute("SELECT 1 FROM administrators").fetchone() or c.execute("SELECT 1 FROM admin_bootstrap WHERE email!=?",(mail,)).fetchone()):
+                parser.error("Administrador já configurado")
+            try: result=make_invite(c,mail,admin=args.action=="invite-admin")
+            except Problem as e: parser.error(e.message)
+        print(result["code"])
+    elif args.action=="promote-admin":
+        mail=email(args.email)
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row=c.execute("SELECT id FROM accounts WHERE email=? AND id NOT IN (SELECT uid FROM disabled_accounts)",(mail,)).fetchone()
+            if not row or c.execute("SELECT 1 FROM administrators").fetchone() or c.execute("SELECT 1 FROM admin_bootstrap").fetchone(): parser.error("Conta inexistente ou administrador já configurado")
+            c.execute("INSERT INTO administrators VALUES(?)",(row["id"],))
+    elif args.action=="revoke":
+        mail=email(args.email)
+        with db() as c:
+            c.execute("DELETE FROM sessions WHERE uid IN (SELECT id FROM accounts WHERE email=?)",(mail,))
+            c.execute("DELETE FROM invites WHERE email=?",(mail,))
+if __name__=="__main__": main()

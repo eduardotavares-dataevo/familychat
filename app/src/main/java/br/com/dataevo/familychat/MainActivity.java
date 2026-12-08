@@ -1,0 +1,387 @@
+package br.com.dataevo.familychat;
+import android.Manifest;
+import android.app.*;
+import android.content.*;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaRecorder;
+import android.media.MediaPlayer;
+import android.content.res.ColorStateList;
+import android.os.*;
+import android.provider.Settings;
+import android.net.Uri;
+import android.text.InputType;
+import android.view.*;
+import android.widget.*;
+import org.json.*;
+import java.util.UUID;
+import java.io.*;
+import android.util.Base64;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.*;
+
+public class MainActivity extends Activity {
+    static final int GREEN=0xff17272d, BG=0xff101b20, CHAT_BG=0xff0b151b, ACCENT=0xff36c9a4, INK=0xffedf3f5, MUTED=0xff9eafb6, SURFACE=0xff202f35, ACTION=0xff087b66;
+    static volatile boolean visible=false;
+    final ExecutorService io=Executors.newSingleThreadExecutor();
+    final Handler main=new Handler(Looper.getMainLooper());
+    LinearLayout root, messages, top; ScrollView scroll; EditText input; CheckBox important;
+    long target=0, reply=0, loadedTarget=-1; String targetName="Família", lastJson="";
+    boolean logged=false, busy=false, fetching=false; TextView status,replyLabel;
+    boolean listing=false,listFetching=false;
+    LinearLayout conversationRows;
+    String listJson="";
+    Button familyButton;
+    Button sendButton,micButton,attachButton;
+    MediaRecorder recorder; MediaPlayer player; File recording,playing;
+    AlertDialog recordingDialog;
+    long mediaTarget,mediaReply;
+    boolean mediaImportant;
+    final ExecutorService mediaIo=Executors.newSingleThreadExecutor();
+    final android.util.LruCache<String,Bitmap> imageCache=new android.util.LruCache<String,Bitmap>(8*1024*1024){
+        @Override protected int sizeOf(String key,Bitmap value){return value.getAllocationByteCount();}
+    };
+    final java.util.HashSet<String> loadingImages=new java.util.HashSet<>();
+    final Runnable refresh=new Runnable(){public void run(){if(logged&&visible)refreshScreen();main.postDelayed(this,4000);}};
+    int dp(float n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
+    TextView text(String s,int size){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(INK);return t;}
+    Button button(String s){Button b=new Button(this);b.setText(s);b.setAllCaps(false);return b;}
+    EditText field(String hint,int type){EditText e=new EditText(this);e.setHint(hint);e.setInputType(type);e.setSingleLine(true);return e;}
+    LinearLayout vertical(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+    void page(){
+        root=vertical();root.setBackgroundColor(BG);
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        if(Build.VERSION.SDK_INT>=30){
+            getWindow().setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener((v,insets)->{
+                android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
+                android.graphics.Insets ime=insets.getInsets(WindowInsets.Type.ime());
+                v.setPadding(bars.left,bars.top,bars.right,Math.max(bars.bottom,ime.bottom));
+                if(scroll!=null&&logged&&ime.bottom>bars.bottom)scroll.post(()->scroll.scrollTo(0,Math.max(0,messages.getHeight()-scroll.getHeight())));
+                return insets;
+            });
+        }else root.setPadding(0,0,0,0);
+        getWindow().setStatusBarColor(GREEN);getWindow().setNavigationBarColor(BG);
+        getWindow().getDecorView().setSystemUiVisibility(0);
+        setContentView(root);root.requestApplyInsets();
+    }
+    GradientDrawable rounded(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
+    Button iconButton(String icon,String label,int color){Button b=button(icon);b.setContentDescription(label);b.setTextSize(20);b.setTextColor(Color.WHITE);b.setMinWidth(0);b.setMinimumWidth(0);b.setMinHeight(0);b.setMinimumHeight(0);b.setPadding(0,0,0,0);b.setBackground(rounded(color,24));return b;}
+    void heading(String title){TextView t=text(title,26);t.setTypeface(null,Typeface.BOLD);t.setTextColor(ACCENT);root.addView(t);}
+    ImageView brandLogo(){ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.familychat_brand);logo.setScaleType(ImageView.ScaleType.FIT_CENTER);logo.setContentDescription("Logomarca FamilyChat");logo.setBackground(rounded(0xfff9f7f8,14));logo.setClipToOutline(true);return logo;}
+    View contactAvatar(long id,String name,int size){if(id==0)return brandLogo();TextView a=text(name.isEmpty()?"?":name.substring(0,1).toUpperCase(Locale.getDefault()),size);a.setGravity(Gravity.CENTER);a.setTextColor(ACCENT);a.setBackground(rounded(0xff25433f,28));return a;}
+    void error(Exception e){Toast.makeText(this,e.getMessage()==null?"Falha de conexão":e.getMessage(),Toast.LENGTH_LONG).show();}
+    @Override public void onCreate(Bundle b){super.onCreate(b);if(Api.token(this).isEmpty())auth(false);else{people();applyIntent();if(Api.prefs(this).getBoolean("background",false))startConnection();}main.post(refresh);}
+    @Override protected void onResume(){super.onResume();visible=true;MessageService.foreground();if(logged){applyIntent();refreshScreen();}}
+    @Override protected void onPause(){visible=false;if(recorder!=null)finishRecording(false);stopAudio();super.onPause();}
+    @Override protected void onStop(){super.onStop();if(logged&&!isChangingConfigurations()&&!choosingImage)MessageService.background();}
+    @Override protected void onDestroy(){main.removeCallbacks(refresh);if(recorder!=null)finishRecording(false);stopAudio();io.shutdownNow();mediaIo.shutdownNow();imageCache.evictAll();super.onDestroy();}
+    @Override protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);if(logged){applyIntent();refreshScreen();}}
+    @Override public void onBackPressed(){if(logged&&!listing&&!busy){people();}else if(!busy)super.onBackPressed();}
+    void refreshScreen(){if(listing)loadConversations();else load();}
+    void applyIntent(){Intent i=getIntent();if(i!=null&&i.hasExtra("target")){long dest=i.getLongExtra("target",0);boolean changed=listing||target!=dest;target=dest;reply=i.getLongExtra("reply",0);targetName=i.getStringExtra("name");if(targetName==null)targetName=target==0?"Família":"Conversa";i.removeExtra("target");if(changed)chat();else updateTitle();}}
+    void auth(boolean register){
+        logged=false;listing=false;messages=null;scroll=null;imageCache.evictAll();loadingImages.clear();stopAudio();page();root.setBackgroundColor(BG);
+        ImageView logo=brandLogo();LinearLayout.LayoutParams logoParams=new LinearLayout.LayoutParams(dp(132),dp(132));logoParams.gravity=Gravity.CENTER_HORIZONTAL;logoParams.topMargin=dp(12);root.addView(logo,logoParams);
+        TextView brand=text("FamilyChat",26);brand.setGravity(Gravity.CENTER);brand.setTypeface(null,Typeface.BOLD);brand.setTextColor(ACCENT);root.addView(brand);
+        TextView tagline=text("Conversas privadas da sua família",16);tagline.setGravity(Gravity.CENTER);root.addView(tagline);
+        EditText mail=field("E-mail",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        EditText password=field("Senha",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText name=field("Seu nome",InputType.TYPE_CLASS_TEXT);EditText invite=field("Código de convite",InputType.TYPE_CLASS_TEXT);
+        root.addView(mail);root.addView(password);if(register){root.addView(name);root.addView(invite);}
+        Button enter=button(register?"Criar conta":"Entrar");root.addView(enter);
+        Button switcher=button(register?"Já tenho conta":"Tenho um convite");root.addView(switcher);
+        switcher.setOnClickListener(v->auth(!register));
+        TextView notice=text("Acesso por convite. Mensagens protegidas em trânsito por HTTPS.",13);root.addView(notice);
+        enter.setOnClickListener(v->{enter.setEnabled(false);String m=mail.getText().toString(),p=password.getText().toString(),n=name.getText().toString(),i=invite.getText().toString();
+            io.execute(()->{try{JSONObject r=Api.call(this,register?"/v1/register":"/v1/login",Api.obj("email",m,"password",p,"name",n,"invite",i),false);
+                Api.save(this,r.getString("token"),r.getLong("uid"));runOnUiThread(()->{people();permissions();});
+            }catch(Exception e){runOnUiThread(()->{enter.setEnabled(true);error(e);});}});
+        });
+    }
+    void permissions(){
+        if(Build.VERSION.SDK_INT>=33&&checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED)requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS},1);
+        new AlertDialog.Builder(this).setTitle("Receber mensagens em segundo plano").setMessage("Ative a conexão de mensagens e, se desejar, permita alertas centrais sobre outros aplicativos. É possível desativar ambos a qualquer momento.").setPositiveButton("Ativar conexão",(d,w)->{Api.prefs(this).edit().putBoolean("background",true).apply();startConnection();}).setNegativeButton("Agora não",null).show();
+    }
+    void startConnection(){try{startForegroundService(new Intent(this,MessageService.class));}catch(Exception e){error(e);}}
+    String alwaysKey(){return "always_reply_"+Api.prefs(this).getLong("uid",0);}
+    boolean alwaysReply(){return Api.prefs(this).getBoolean(alwaysKey(),false);}
+    void settings(){
+        if(!logged||!listing)return;
+        LinearLayout panel=vertical();panel.setPadding(dp(20),dp(12),dp(20),dp(12));
+        Switch always=new Switch(this);always.setText("Solicitar resposta sempre");always.setTextSize(16);always.setChecked(alwaysReply());panel.addView(always,new LinearLayout.LayoutParams(-1,dp(52)));
+        panel.addView(text("Marca automaticamente a solicitação de resposta em novas mensagens de texto, imagens e áudios. Você pode desmarcar antes de enviar.",13));
+        always.setOnCheckedChangeListener((v,on)->{Api.prefs(this).edit().putBoolean(alwaysKey(),on).apply();if(!listing&&important!=null)important.setChecked(on);});
+        Switch background=new Switch(this);background.setText("Conexão em segundo plano");background.setChecked(Api.prefs(this).getBoolean("background",false));panel.addView(background,new LinearLayout.LayoutParams(-1,dp(56)));
+        background.setOnCheckedChangeListener((v,on)->{Api.prefs(this).edit().putBoolean("background",on).apply();if(on)startConnection();else stopService(new Intent(this,MessageService.class));});
+        if(Api.isAdmin(this)){
+            Switch reminders=new Switch(this);reminders.setText("Relembrar pedidos de resposta");reminders.setChecked(Api.repeatRequests(this));panel.addView(reminders,new LinearLayout.LayoutParams(-1,dp(56)));
+            reminders.setOnCheckedChangeListener((v,on)->Api.setRepeatRequests(this,on));
+        }
+        panel.addView(text("Se você sair sem enviar mensagem, o alerta poderá voltar. Fechar adia por um minuto. Até dois lembretes por pedido.",13));
+        Button overlays=button("Configurar alertas centrais");panel.addView(overlays);overlays.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Alertas centrais").setMessage("Permissão opcional. Os alertas são dispensáveis e não bloqueiam o tablet.").setPositiveButton("Configurar",(a,b)->startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName())))).setNegativeButton("Cancelar",null).show());
+        Button logout=button("Sair da conta");panel.addView(logout);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Configurações").setView(panel).setPositiveButton("Fechar",null).create();
+        logout.setOnClickListener(v->{if(busy)return;dialog.dismiss();stopService(new Intent(this,MessageService.class));io.execute(()->{try{Api.call(this,"/v1/logout",Api.obj(),true);}catch(Exception ignored){}Api.clear(this);runOnUiThread(()->auth(false));});});
+        dialog.show();
+    }
+    void chat(){
+        logged=true;listing=false;lastJson="";loadedTarget=-1;page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));top.setBackgroundColor(GREEN);
+        Button people=iconButton("‹","Conversas",GREEN);top.addView(people,new LinearLayout.LayoutParams(dp(40),dp(48)));
+        View avatar=contactAvatar(target,targetName,20);top.addView(avatar,new LinearLayout.LayoutParams(dp(42),dp(42)));
+        LinearLayout names=vertical();names.setPadding(dp(12),0,0,0);status=text("Família",19);status.setTextColor(Color.WHITE);status.setTypeface(null,Typeface.BOLD);names.addView(status);
+        TextView subtitle=text("FamilyChat",12);subtitle.setTextColor(0xffd1ebe4);names.addView(subtitle);top.addView(names,new LinearLayout.LayoutParams(0,-2,1));root.addView(top);
+        people.setOnClickListener(v->people());names.setOnClickListener(v->people());
+        scroll=new ScrollView(this);scroll.setFillViewport(false);messages=vertical();messages.setPadding(dp(8),dp(6),dp(8),dp(6));scroll.addView(messages);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        replyLabel=text("",13);replyLabel.setBackgroundColor(0xff25433f);replyLabel.setPadding(dp(12),dp(6),dp(12),dp(6));root.addView(replyLabel);replyLabel.setOnClickListener(v->{reply=0;updateTitle();});
+        important=new CheckBox(this);important.setText("Solicitar resposta");important.setTextSize(12);important.setChecked(alwaysReply());important.setButtonTintList(ColorStateList.valueOf(ACCENT));root.addView(important,new LinearLayout.LayoutParams(-1,dp(34)));
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.BOTTOM);row.setPadding(dp(6),dp(2),dp(6),dp(6));row.setBackgroundColor(CHAT_BG);
+        LinearLayout composer=new LinearLayout(this);composer.setGravity(Gravity.CENTER_VERTICAL);composer.setBackground(rounded(SURFACE,24));composer.setPadding(dp(6),0,dp(6),0);
+        attachButton=iconButton("＋","Anexar imagem",ACTION);composer.addView(attachButton,new LinearLayout.LayoutParams(dp(36),dp(36)));
+        input=new EditText(this);input.setHint("Mensagem");input.setTextSize(16);input.setBackgroundColor(Color.TRANSPARENT);input.setPadding(dp(8),dp(10),dp(8),dp(10));input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);input.setMaxLines(4);input.setMinHeight(dp(48));composer.addView(input,new LinearLayout.LayoutParams(0,-2,1));row.addView(composer,new LinearLayout.LayoutParams(0,-2,1));
+        micButton=iconButton("🎙","Gravar áudio",ACTION);sendButton=iconButton("➤","Enviar mensagem",ACTION);
+        LinearLayout.LayoutParams action=new LinearLayout.LayoutParams(dp(48),dp(48));action.leftMargin=dp(5);row.addView(micButton,action);LinearLayout.LayoutParams action2=new LinearLayout.LayoutParams(dp(48),dp(48));action2.leftMargin=dp(5);row.addView(sendButton,action2);root.addView(row);
+        sendButton.setVisibility(View.GONE);input.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int a,int c,int f){}public void onTextChanged(CharSequence s,int a,int b,int c){boolean has=s.toString().trim().length()>0;sendButton.setVisibility(has?View.VISIBLE:View.GONE);micButton.setVisibility(has?View.GONE:View.VISIBLE);}public void afterTextChanged(android.text.Editable e){}});
+        sendButton.setOnClickListener(v->send(sendButton));attachButton.setOnClickListener(v->pickImage());micButton.setOnClickListener(v->requestRecording());
+        root.setFocusableInTouchMode(true);root.requestFocus();
+        applyIntent();updateTitle();load();if(Api.prefs(this).getBoolean("background",false))startConnection();
+    }
+    void updateTitle(){if(status!=null)status.setText(targetName);if(replyLabel!=null){replyLabel.setText(reply>0?"Respondendo à mensagem • toque para cancelar":"");replyLabel.setVisibility(reply>0?View.VISIBLE:View.GONE);}}
+    void family(){
+        io.execute(()->{try{
+            JSONObject data=Api.call(this,"/v1/admin/family",null,true);
+            runOnUiThread(()->{if(logged&&!isFinishing())showFamily(data);});
+        }catch(Exception e){runOnUiThread(()->error(e));}});
+    }
+    void showFamily(JSONObject data){
+        ScrollView sc=new ScrollView(this);LinearLayout panel=vertical();panel.setPadding(dp(18),dp(8),dp(18),dp(12));sc.addView(panel);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Gerenciar família").setView(sc).setNegativeButton("Fechar",null).create();
+        panel.addView(text("Convide alguém da sua família",17));
+        EditText name=field("Nome",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        EditText mail=field("E-mail",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
+        panel.addView(name);panel.addView(mail);Button create=button("Gerar convite");panel.addView(create);
+        create.setOnClickListener(v->createInvite(dialog,create,name.getText().toString().trim(),mail.getText().toString().trim()));
+        TextView membersTitle=text("Usuários da família",18);membersTitle.setTypeface(null,Typeface.BOLD);membersTitle.setPadding(0,dp(12),0,0);panel.addView(membersTitle);
+        JSONArray members=data.optJSONArray("members");
+        if(members!=null)for(int i=0;i<members.length();i++){
+            JSONObject m=members.optJSONObject(i);if(m==null)continue;
+            boolean admin=m.optInt("admin")!=0,disabled=m.optInt("disabled")!=0;
+            panel.addView(text(m.optString("name")+" • "+(admin?"Administrador":disabled?"Bloqueado":"Ativo"),16));
+            panel.addView(text(m.optString("email"),13));
+            if(!admin){Button action=button(disabled?"Reativar usuário":"Bloquear usuário");panel.addView(action);
+                action.setOnClickListener(v->new AlertDialog.Builder(this).setTitle(disabled?"Reativar usuário?":"Bloquear usuário?")
+                    .setMessage(disabled?"O usuário poderá entrar novamente.":"O acesso e as sessões deste usuário serão revogados.")
+                    .setNegativeButton("Voltar",null).setPositiveButton("Confirmar",(d,w)->adminChange(dialog,action,"/v1/admin/member","id",m.optLong("id"),"disabled",!disabled)).show());}
+        }
+        TextView invitesTitle=text("Convites",18);invitesTitle.setTypeface(null,Typeface.BOLD);invitesTitle.setPadding(0,dp(12),0,0);panel.addView(invitesTitle);
+        JSONArray invites=data.optJSONArray("invites");
+        if(invites==null||invites.length()==0)panel.addView(text("Nenhum convite pendente.",14));
+        else for(int i=0;i<invites.length();i++){
+            JSONObject invite=invites.optJSONObject(i);if(invite==null)continue;
+            String email=invite.optString("email"),person=invite.optString("name");
+            boolean expired=invite.optLong("expires")<=System.currentTimeMillis()/1000;
+            panel.addView(text((person.isEmpty()?email:person)+" • "+(expired?"Expirado":"Pendente"),16));
+            if(!person.isEmpty())panel.addView(text(email,13));
+            LinearLayout actions=new LinearLayout(this);Button resend=button("Reenviar"),cancel=button("Cancelar");actions.addView(resend,new LinearLayout.LayoutParams(0,-2,1));actions.addView(cancel,new LinearLayout.LayoutParams(0,-2,1));panel.addView(actions);
+            resend.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Renovar convite?").setMessage("O código anterior deixará de funcionar.").setNegativeButton("Voltar",null).setPositiveButton("Renovar",(d,w)->createInvite(dialog,resend,person.isEmpty()?email.split("@")[0]:person,email)).show());
+            cancel.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Cancelar convite?").setNegativeButton("Voltar",null).setPositiveButton("Cancelar convite",(d,w)->adminChange(dialog,cancel,"/v1/admin/cancel","email",email)).show());
+        }
+        dialog.show();
+    }
+    void createInvite(AlertDialog dialog,Button action,String name,String email){
+        if(name.isEmpty()||email.isEmpty()){Toast.makeText(this,"Informe nome e e-mail",Toast.LENGTH_SHORT).show();return;}
+        action.setEnabled(false);
+        io.execute(()->{try{
+            JSONObject invite=Api.call(this,"/v1/admin/invite",Api.obj("name",name,"email",email),true);
+            runOnUiThread(()->{action.setEnabled(true);if(!logged||isFinishing())return;dialog.dismiss();shareInvite(invite);});
+        }catch(Exception e){runOnUiThread(()->{action.setEnabled(true);error(e);});}});
+    }
+    void adminChange(AlertDialog dialog,Button action,String path,Object... args){
+        action.setEnabled(false);
+        io.execute(()->{try{
+            Api.call(this,path,Api.obj(args),true);
+            runOnUiThread(()->{dialog.dismiss();if(logged)family();});
+        }catch(Exception e){runOnUiThread(()->{action.setEnabled(true);error(e);});}});
+    }
+    void shareInvite(JSONObject invite){
+        String email=invite.optString("email"),code=invite.optString("code");
+        String message="Olá, "+invite.optString("name")+"! Você recebeu um convite para o FamilyChat.\n\nBaixe o aplicativo em https://familychat.dataevo.com.br/\nToque em Tenho um convite e cadastre-se com o e-mail "+email+".\nCódigo: "+code+"\n\nEste convite é individual e expira em 72 horas. Não compartilhe com terceiros.";
+        new AlertDialog.Builder(this).setTitle("Convite criado • válido por 72 horas")
+            .setItems(new String[]{"Compartilhar (WhatsApp ou outros)","Enviar por e-mail","Copiar convite"},(d,w)->{
+                try{
+                    if(w==0){Intent share=new Intent(Intent.ACTION_SEND);share.setType("text/plain");share.putExtra(Intent.EXTRA_TEXT,message);startActivity(Intent.createChooser(share,"Compartilhar convite"));}
+                    if(w==1){Intent mail=new Intent(Intent.ACTION_SENDTO,Uri.parse("mailto:"+Uri.encode(email)+"?subject="+Uri.encode("Convite FamilyChat")+"&body="+Uri.encode(message)));startActivity(mail);}
+                    if(w==2){android.content.ClipboardManager clipboard=getSystemService(android.content.ClipboardManager.class);ClipData clip=ClipData.newPlainText("Convite FamilyChat",message);if(Build.VERSION.SDK_INT>=33){android.os.PersistableBundle extras=new android.os.PersistableBundle();extras.putBoolean("android.content.extra.IS_SENSITIVE",true);clip.getDescription().setExtras(extras);}clipboard.setPrimaryClip(clip);Toast.makeText(this,"Convite copiado",Toast.LENGTH_SHORT).show();}
+                }catch(ActivityNotFoundException e){Toast.makeText(this,"Nenhum aplicativo disponível para enviar. Renove o convite para compartilhar novamente.",Toast.LENGTH_LONG).show();}
+                family();
+            }).setNegativeButton("Fechar",(d,w)->family()).show();
+    }
+    void people(){
+        if(busy)return;
+        if(input!=null){android.view.inputmethod.InputMethodManager keyboard=getSystemService(android.view.inputmethod.InputMethodManager.class);keyboard.hideSoftInputFromWindow(input.getWindowToken(),0);}
+        stopAudio();logged=true;listing=true;messages=null;scroll=null;input=null;important=null;reply=0;listJson="";page();root.setBackgroundColor(BG);
+        LinearLayout header=new LinearLayout(this);header.setPadding(dp(16),dp(8),dp(8),dp(8));header.setBackgroundColor(GREEN);header.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams brandParams=new LinearLayout.LayoutParams(dp(46),dp(46));brandParams.rightMargin=dp(10);header.addView(brandLogo(),brandParams);
+        TextView title=text("FamilyChat",24);title.setTextColor(Color.WHITE);title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(48),1));title.setGravity(Gravity.CENTER_VERTICAL);
+        Button settingsButton=iconButton("⋮","Menu de opções",GREEN);header.addView(settingsButton,new LinearLayout.LayoutParams(dp(48),dp(48)));root.addView(header);
+        final boolean[] admin={false};
+        settingsButton.setOnClickListener(v->{if(!logged||!listing)return;PopupMenu menu=new PopupMenu(this,settingsButton);menu.getMenu().add(0,1,0,"Configurações");if(admin[0])menu.getMenu().add(0,2,1,"Gerenciar família");menu.setOnMenuItemClickListener(item->{if(item.getItemId()==1){settings();return true;}if(item.getItemId()==2&&admin[0]){family();return true;}return false;});menu.show();});
+        TextView section=text("Conversas",18);section.setTextColor(ACCENT);section.setTypeface(null,Typeface.BOLD);section.setPadding(dp(16),dp(14),dp(16),dp(12));root.addView(section);
+        ScrollView list=new ScrollView(this);conversationRows=vertical();list.addView(conversationRows);root.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+        TextView loading=text("Carregando conversas…",14);loading.setPadding(dp(16),dp(16),dp(16),dp(16));conversationRows.addView(loading);
+        LinearLayout current=conversationRows;String session=Api.token(this);
+        io.execute(()->{try{boolean allowed=Api.call(this,"/v1/me",null,true).optBoolean("admin");Api.cacheRole(this,session,allowed);runOnUiThread(()->{if(logged&&listing&&conversationRows==current&&session.equals(Api.token(this)))admin[0]=allowed;});}catch(Exception ignored){}});
+        loadConversations();
+    }
+    void loadConversations(){
+        if(!logged||!listing||listFetching)return;listFetching=true;String token=Api.token(this);LinearLayout current=conversationRows;
+        io.execute(()->{try{
+            JSONArray list=Api.call(this,"/v1/conversations",null,true).getJSONArray("conversations");
+            runOnUiThread(()->{listFetching=false;if(logged&&listing&&current==conversationRows&&token.equals(Api.token(this)))renderConversations(list);});
+        }catch(Exception e){runOnUiThread(()->{listFetching=false;if(!logged||!listing||current!=conversationRows||!token.equals(Api.token(this)))return;if(e instanceof Api.Failure&&((Api.Failure)e).status==401){stopService(new Intent(this,MessageService.class));Api.clear(this);auth(false);}else if(listJson.isEmpty()){current.removeAllViews();TextView retry=text("Sem conexão • toque para tentar novamente",15);retry.setPadding(dp(16),dp(16),dp(16),dp(16));current.addView(retry);retry.setOnClickListener(v->loadConversations());}});}});
+    }
+    void renderConversations(JSONArray list){
+        String raw=list.toString();if(raw.equals(listJson))return;listJson=raw;conversationRows.removeAllViews();long uid=Api.prefs(this).getLong("uid",0);
+        for(int i=0;i<list.length();i++){
+            JSONObject c=list.optJSONObject(i);if(c==null)continue;long id=c.optLong("id");String name=c.optString("name");int unread=c.optInt("unread");JSONObject last=c.optJSONObject("last");
+            LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(14),dp(12),dp(14),dp(12));row.setBackgroundResource(android.R.drawable.list_selector_background);
+            View avatar=contactAvatar(id,name,22);row.addView(avatar,new LinearLayout.LayoutParams(dp(52),dp(52)));
+            LinearLayout middle=vertical();middle.setPadding(dp(12),0,dp(8),0);TextView title=text(name,17);title.setTypeface(null,Typeface.BOLD);middle.addView(title);
+            String preview=last==null?(id==0?"Grupo da família":"Iniciar conversa"):(last.optLong("sender")==uid?"Você: ":id==0?last.optString("sender_name")+": ":"")+last.optString("body");
+            TextView detail=text(preview,14);detail.setTextColor(MUTED);detail.setSingleLine(true);detail.setEllipsize(android.text.TextUtils.TruncateAt.END);middle.addView(detail);row.addView(middle,new LinearLayout.LayoutParams(0,-2,1));
+            LinearLayout right=vertical();right.setGravity(Gravity.END);if(last!=null){long when=last.optLong("created")*1000;String fmt=new SimpleDateFormat("yyyyMMdd",Locale.getDefault()).format(new Date(when)).equals(new SimpleDateFormat("yyyyMMdd",Locale.getDefault()).format(new Date()))?"HH:mm":"dd/MM";TextView time=text(new SimpleDateFormat(fmt,Locale.getDefault()).format(new Date(when)),12);time.setTextColor(unread>0?ACCENT:MUTED);right.addView(time);}
+            if(unread>0){TextView count=text(unread>99?"99+":String.valueOf(unread),12);count.setTextColor(BG);count.setGravity(Gravity.CENTER);count.setBackground(rounded(ACCENT,13));count.setPadding(dp(6),0,dp(6),0);LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-2,dp(24));cp.topMargin=dp(5);right.addView(count,cp);}
+            row.addView(right);row.setOnClickListener(v->{target=id;targetName=name;reply=0;chat();});conversationRows.addView(row);
+            View line=new View(this);line.setBackgroundColor(0xff27363d);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(1));lp.leftMargin=dp(78);conversationRows.addView(line,lp);
+        }
+    }
+    void captureMediaTarget(){mediaTarget=target;mediaReply=reply;mediaImportant=important.isChecked();}
+    boolean choosingImage=false;
+    void pickImage(){
+        if(busy)return;captureMediaTarget();
+        Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("image/*");i.addCategory(Intent.CATEGORY_OPENABLE);
+        try{choosingImage=true;startActivityForResult(i,20);}catch(ActivityNotFoundException e){choosingImage=false;error(e);}
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(request==20)choosingImage=false;
+        if(request!=20||result!=RESULT_OK||data==null||data.getData()==null||!logged)return;
+        Uri uri=data.getData();long dest=mediaTarget,parent=mediaReply;boolean flag=mediaImportant;
+        busy=true;attachButton.setEnabled(false);
+        mediaIo.execute(()->{try{
+            BitmapFactory.Options options=new BitmapFactory.Options();options.inJustDecodeBounds=true;
+            try(InputStream in=getContentResolver().openInputStream(uri)){BitmapFactory.decodeStream(in,null,options);}
+            if(options.outWidth<=0||options.outHeight<=0)throw new IOException("Imagem inválida");
+            options.inSampleSize=1;while(Math.max(options.outWidth,options.outHeight)/options.inSampleSize>1600)options.inSampleSize*=2;
+            options.inJustDecodeBounds=false;
+            Bitmap bitmap;
+            try(InputStream in=getContentResolver().openInputStream(uri)){bitmap=BitmapFactory.decodeStream(in,null,options);}
+            if(bitmap==null)throw new IOException("Não foi possível abrir a imagem");
+            ByteArrayOutputStream out=new ByteArrayOutputStream();int quality=85;
+            do{out.reset();bitmap.compress(Bitmap.CompressFormat.JPEG,quality,out);quality-=15;}while(out.size()>1048576&&quality>=25);
+            byte[] bytes=out.toByteArray();bitmap.recycle();if(bytes.length>1048576)throw new IOException("Imagem muito grande");
+            runOnUiThread(()->{busy=false;attachButton.setEnabled(true);if(!logged)return;new AlertDialog.Builder(this).setTitle("Enviar imagem?").setMessage("A imagem será enviada para a conversa selecionada.").setNegativeButton("Cancelar",null).setPositiveButton("Enviar",(d,w)->sendMedia("image",bytes,dest,parent,flag)).show();});
+        }catch(Exception e){runOnUiThread(()->{busy=false;attachButton.setEnabled(true);error(e);});}});
+    }
+    void requestRecording(){
+        if(busy||recorder!=null)return;captureMediaTarget();
+        if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO},21);return;}
+        beginRecording();
+    }
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] grants){
+        super.onRequestPermissionsResult(request,permissions,grants);
+        if(request==21&&grants.length>0&&grants[0]==PackageManager.PERMISSION_GRANTED&&logged&&visible)beginRecording();
+    }
+    void beginRecording(){
+        if(busy||recorder!=null||!logged)return;
+        stopAudio();
+        try{
+            recording=File.createTempFile("voice-",".m4a",getCacheDir());
+            recorder=new MediaRecorder();
+            recorder.setAudioSource(MediaRecorder.AudioSource.MIC);recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC);
+            recorder.setAudioChannels(1);recorder.setAudioSamplingRate(22050);recorder.setAudioEncodingBitRate(32000);recorder.setMaxDuration(120000);recorder.setMaxFileSize(1000000);
+            recorder.setOutputFile(recording.getAbsolutePath());
+            recorder.setOnInfoListener((r,what,extra)->{if(what==MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED||what==MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED)finishRecording(true);});
+            recorder.prepare();recorder.start();
+            Chronometer timer=new Chronometer(this);timer.setTextSize(24);timer.setGravity(Gravity.CENTER);timer.setPadding(0,dp(16),0,dp(16));timer.setBase(SystemClock.elapsedRealtime());timer.start();
+            recordingDialog=new AlertDialog.Builder(this).setTitle("Gravando mensagem de voz").setView(timer).setNegativeButton("Cancelar",(d,w)->finishRecording(false)).setPositiveButton("Enviar",(d,w)->finishRecording(true)).setOnCancelListener(d->finishRecording(false)).create();
+            recordingDialog.show();
+        }catch(Exception e){finishRecording(false);error(e);}
+    }
+    void finishRecording(boolean send){
+        MediaRecorder r=recorder;recorder=null;File file=recording;recording=null;
+        if(r!=null){try{r.stop();}catch(Exception e){send=false;}finally{r.release();}}
+        if(recordingDialog!=null){recordingDialog.dismiss();recordingDialog=null;}
+        if(file==null)return;
+        try{if(send&&logged&&file.length()>0&&file.length()<=1048576){byte[] bytes=java.nio.file.Files.readAllBytes(file.toPath());sendMedia("audio",bytes,mediaTarget,mediaReply,mediaImportant);}}
+        catch(Exception e){error(e);}finally{file.delete();}
+    }
+    void sendMedia(String kind,byte[] bytes,long dest,long parent,boolean flag){
+        sendMedia(kind,bytes,dest,parent,flag,UUID.randomUUID().toString(),Api.token(this));
+    }
+    void sendMedia(String kind,byte[] bytes,long dest,long parent,boolean flag,String id,String token){
+        if(busy||!logged||!token.equals(Api.token(this)))return;busy=true;attachButton.setEnabled(false);micButton.setEnabled(false);sendButton.setEnabled(false);
+        mediaIo.execute(()->{try{
+            if(!token.equals(Api.token(this)))throw new IOException("Sessão alterada");
+            Api.call(this,"/v1/send",Api.obj("target",dest,"body","mídia","important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent,"media_kind",kind,"media",Base64.encodeToString(bytes,Base64.NO_WRAP)),true);
+            runOnUiThread(()->{MessageService.sent(dest);enableComposer();if(logged&&!listing&&target==dest){important.setChecked(alwaysReply());reply=0;updateTitle();load();}});
+        }catch(Exception e){runOnUiThread(()->{enableComposer();if(logged&&token.equals(Api.token(this)))new AlertDialog.Builder(this).setTitle("Não foi possível enviar").setMessage(e.getMessage()).setNegativeButton("Descartar",null).setPositiveButton("Tentar novamente",(d,w)->sendMedia(kind,bytes,dest,parent,flag,id,token)).show();});}});
+    }
+    void enableComposer(){busy=false;if(attachButton!=null){attachButton.setEnabled(true);micButton.setEnabled(true);sendButton.setEnabled(true);}}
+    byte[] fetchMedia(long id) throws Exception{
+        return Base64.decode(Api.call(this,"/v1/media",Api.obj("id",id),true).getString("data"),Base64.DEFAULT);
+    }
+    void imageBubble(LinearLayout bubble,long id){
+        String key=Api.prefs(this).getLong("uid",0)+":"+id;Bitmap cached=imageCache.get(key);
+        ImageView image=new ImageView(this);image.setAdjustViewBounds(true);image.setMaxWidth(dp(248));image.setMaxHeight(dp(260));image.setContentDescription("Imagem recebida");
+        if(cached!=null){image.setImageBitmap(cached);bubble.addView(image);image.setOnClickListener(v->showImage(cached));}
+        else{
+            Button open=button("📷 Ver imagem");bubble.addView(open);
+            open.setOnClickListener(v->{if(loadingImages.contains(key))return;loadingImages.add(key);open.setEnabled(false);String token=Api.token(this);
+                mediaIo.execute(()->{try{byte[] bytes=fetchMedia(id);BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;BitmapFactory.decodeByteArray(bytes,0,bytes.length,o);if(o.outWidth<=0||o.outHeight<=0)throw new IOException("Imagem inválida");o.inSampleSize=1;while(Math.max(o.outWidth,o.outHeight)/o.inSampleSize>1600)o.inSampleSize*=2;o.inJustDecodeBounds=false;Bitmap bmp=BitmapFactory.decodeByteArray(bytes,0,bytes.length,o);if(bmp==null)throw new IOException("Imagem inválida");
+                    runOnUiThread(()->{loadingImages.remove(key);open.setEnabled(true);if(!logged||!token.equals(Api.token(this)))return;imageCache.put(key,bmp);lastJson="";load();showImage(bmp);});
+                }catch(Exception e){runOnUiThread(()->{loadingImages.remove(key);open.setEnabled(true);error(e);});}});});
+        }
+    }
+    void showImage(Bitmap bmp){ImageView image=new ImageView(this);image.setAdjustViewBounds(true);image.setImageBitmap(bmp);new AlertDialog.Builder(this).setView(image).setPositiveButton("Fechar",null).show();}
+    void playVoice(long id,Button b){
+        stopAudio();b.setEnabled(false);String token=Api.token(this);
+        mediaIo.execute(()->{File file=null;try{
+            byte[] bytes=fetchMedia(id);file=File.createTempFile("play-",".m4a",getCacheDir());try(FileOutputStream out=new FileOutputStream(file)){out.write(bytes);}File ready=file;
+            runOnUiThread(()->{b.setEnabled(true);if(!logged||!visible||!token.equals(Api.token(this))){ready.delete();return;}try{stopAudio();playing=ready;player=new MediaPlayer();player.setDataSource(ready.getAbsolutePath());player.setOnCompletionListener(p->stopAudio());player.setOnErrorListener((p,w,e)->{stopAudio();return true;});player.setOnPreparedListener(p->p.start());player.prepareAsync();}catch(Exception e){stopAudio();error(e);}});
+        }catch(Exception e){if(file!=null)file.delete();runOnUiThread(()->{b.setEnabled(true);error(e);});}});
+    }
+    void stopAudio(){if(player!=null){player.release();player=null;}if(playing!=null){playing.delete();playing=null;}}
+    void send(Button b){if(busy)return;String body=input.getText().toString().trim();if(body.isEmpty())return;boolean flag=important.isChecked();long dest=target,parent=reply;String id=UUID.randomUUID().toString();busy=true;b.setEnabled(false);
+        io.execute(()->{try{Api.call(this,"/v1/send",Api.obj("target",dest,"body",body,"important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent),true);runOnUiThread(()->{MessageService.sent(dest);busy=false;b.setEnabled(true);if(logged&&!listing&&target==dest){input.setText("");important.setChecked(alwaysReply());reply=0;updateTitle();load();}});}
+        catch(Exception e){runOnUiThread(()->{busy=false;b.setEnabled(true);error(e);});}});}
+    void load(){if(!logged||listing||fetching||messages==null)return;fetching=true;long dest=target;
+        io.execute(()->{try{JSONArray a=Api.call(this,"/v1/history",Api.obj("target",dest),true).getJSONArray("messages");
+            runOnUiThread(()->{fetching=false;if(!logged||listing||target!=dest)return;render(a,dest);});}
+            catch(Exception e){runOnUiThread(()->{fetching=false;if(!logged||listing)return;if(e instanceof Api.Failure&&((Api.Failure)e).status==401){stopService(new Intent(this,MessageService.class));Api.clear(this);auth(false);}else if(messages!=null&&messages.getChildCount()==0)status.setText(targetName+" • sem conexão");});}});
+    }
+    void render(JSONArray a,long dest){String raw=a.toString();status.setText(targetName);if(raw.equals(lastJson)&&loadedTarget==dest)return;boolean atBottom=loadedTarget!=dest||messages.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80);int oldY=scroll.getScrollY();lastJson=raw;loadedTarget=dest;messages.removeAllViews();JSONArray read=new JSONArray();long uid=Api.prefs(this).getLong("uid",0);
+        for(int i=0;i<a.length();i++){JSONObject m=a.optJSONObject(i);if(m==null)continue;boolean own=m.optLong("sender")==uid;long mid=m.optLong("id");
+            LinearLayout bubble=vertical();bubble.setPadding(dp(12),dp(8),dp(12),dp(8));android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();bg.setColor(own?0xff16483e:SURFACE);bg.setCornerRadius(dp(12));bubble.setBackground(bg);
+            LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.gravity=own?Gravity.END:Gravity.START;p.setMargins(dp(4),dp(4),dp(4),dp(4));messages.addView(bubble,p);
+            TextView label=text((own?"Você":m.optString("sender_name"))+(m.optInt("important")!=0?" • Importante":""),12);label.setTypeface(null,Typeface.BOLD);bubble.addView(label);
+            if(m.optInt("important")!=0){TextView flag=text("! Resposta solicitada",11);flag.setTextColor(0xffffcc80);bubble.addView(flag);}
+            String kind=m.optString("media_kind","");
+            if(kind.equals("image"))imageBubble(bubble,mid);
+            else if(kind.equals("audio")){LinearLayout voice=new LinearLayout(this);voice.setGravity(Gravity.CENTER_VERTICAL);Button play=iconButton("▶","Reproduzir áudio",ACCENT);voice.addView(play,new LinearLayout.LayoutParams(dp(42),dp(42)));TextView wave=text("Mensagem de voz",14);wave.setPadding(dp(10),0,dp(8),0);wave.setTextColor(ACCENT);voice.addView(wave);Button stop=iconButton("■","Parar áudio",ACCENT);voice.addView(stop,new LinearLayout.LayoutParams(dp(36),dp(36)));bubble.addView(voice);play.setOnClickListener(v->playVoice(mid,play));stop.setOnClickListener(v->stopAudio());}
+            else{TextView body=text(m.optString("body"),16);body.setMaxWidth(dp(280));bubble.addView(body);}
+            String time=new SimpleDateFormat("HH:mm",Locale.getDefault()).format(new Date(m.optLong("created")*1000));
+            String receipt=own?(m.optInt("replied")>0?" · Respondida":m.optInt("seen")>=m.optInt("recipients")&&m.optInt("seen")>0?" ✓✓":m.optInt("delivered")>=m.optInt("recipients")&&m.optInt("delivered")>0?" ✓✓":" ✓"):"";
+            TextView stamp=text(time+receipt,11);stamp.setGravity(Gravity.END);stamp.setTextColor(own&&m.optInt("seen")>0?0xff74c9ff:MUTED);bubble.addView(stamp);
+            if(!own){if(visible)read.put(mid);bubble.setOnLongClickListener(v->{reply=mid;updateTitle();input.requestFocus();return true;});}
+        }
+        if(a.length()==0)messages.addView(text("Nenhuma mensagem ainda.",15));scroll.post(()->scroll.scrollTo(0,atBottom?Math.max(0,messages.getHeight()-scroll.getHeight()):oldY));
+        if(read.length()>0)io.execute(()->{try{Api.call(this,"/v1/ack",Api.obj("ids",read,"seen",true),true);}catch(Exception ignored){}});
+    }
+}
