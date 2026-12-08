@@ -14,6 +14,8 @@ class FamilyChatTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         server.DB=Path(self.tmp.name)/"chat.sqlite"
+        self.original_apk=server.APK
+        server.APK=Path(self.tmp.name)/"familychat.apk"
         server.LIMITS.clear()
         server.init()
         self.http=server.Server(("127.0.0.1",0),server.Handler)
@@ -21,7 +23,7 @@ class FamilyChatTest(unittest.TestCase):
         self.thread.start()
         self.url="http://127.0.0.1:"+str(self.http.server_port)
     def tearDown(self):
-        self.http.shutdown(); self.http.server_close(); self.thread.join(); self.tmp.cleanup()
+        self.http.shutdown(); self.http.server_close(); self.thread.join(); server.APK=self.original_apk; self.tmp.cleanup()
     def call(self,path,data=None,token=None):
         headers={}
         if token: headers["Authorization"]="Bearer "+token
@@ -58,6 +60,52 @@ class FamilyChatTest(unittest.TestCase):
         self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["messages"][0]["replied"],1)
         self.assertEqual(self.call("/v1/logout",{},tb)[0],200)
         self.assertEqual(self.call("/v1/people",token=tb)[0],401)
+
+    def test_idempotent_retry_after_recipient_block_and_conflicting_payload(self):
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        with server.db() as db: db.execute("INSERT INTO administrators VALUES(?)",(a,))
+        payload={"target":b,"body":"Mensagem original","client_id":"retry-message-123"}
+        status,r=self.call("/v1/send",payload,ta)
+        self.assertEqual(status,200)
+        mid=r["id"]
+        self.assertEqual(self.call("/v1/admin/member",{"id":b,"disabled":True},ta)[0],200)
+        self.assertEqual(self.call("/v1/send",payload,ta),(200,{"id":mid}))
+        self.assertEqual(self.call("/v1/send",dict(payload,body="Outra mensagem"),ta)[0],409)
+        self.assertEqual(self.call("/v1/send",dict(payload,target=0),ta)[0],409)
+        self.assertEqual(self.call("/v1/send",dict(payload,client_id="new-message-123"),ta)[0],404)
+        self.assertEqual(len(self.call("/v1/history",{"target":b},ta)[1]["messages"]),1)
+
+    def test_distribution_manifest_and_malformed_unicode(self):
+        import hashlib
+        status,r=self.call("/v1/version")
+        self.assertEqual(status,200)
+        self.assertFalse(r["apk_available"])
+        fake=b"test-only distribution artifact"
+        server.APK.write_bytes(fake)
+        status,r=self.call("/v1/version")
+        self.assertEqual(status,200)
+        self.assertEqual(r["version"],server.VERSION)
+        self.assertEqual(r["version_code"],server.VERSION_CODE)
+        self.assertEqual(r["apk_size"],len(fake))
+        self.assertEqual(r["apk_sha256"],hashlib.sha256(fake).hexdigest())
+        with urlopen(self.url+"/download/familychat.apk") as response:
+            self.assertEqual(response.read(),fake)
+            self.assertIn(server.VERSION,response.headers["Content-Disposition"])
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"\ud800","client_id":"bad-unicode-123"},ta)[0],400)
+
+    def test_revoked_session_cannot_ack_or_read(self):
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        b2=self.call("/v1/login",{"email":"b@example.com","password":"test-password-123"})[1]["token"]
+        mid=self.call("/v1/send",{"target":b,"body":"private","client_id":"revocation-test-123"},ta)[1]["id"]
+        self.assertEqual(self.call("/v1/sessions/revoke-others",{},b2)[0],200)
+        self.assertEqual(self.call("/v1/ack",{"ids":[mid],"seen":True},tb)[0],401)
+        self.assertEqual(self.call("/v1/events?after=0",token=tb)[0],401)
+        self.assertEqual(self.call("/v1/history",{"target":a},tb)[0],401)
+        self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["messages"][0]["seen"],0)
 
     def test_pending_reply_requires_actual_send(self):
         a,ta=self.account("a@example.com","A")

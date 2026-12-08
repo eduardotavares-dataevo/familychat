@@ -11,6 +11,7 @@ import secrets
 import sqlite3
 import threading
 import time
+from functools import lru_cache
 from collections import defaultdict
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,8 +20,8 @@ from urllib.parse import urlsplit, parse_qs
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "0.15.0"
-VERSION_CODE = 15
+VERSION = "1.0.0"
+VERSION_CODE = 100
 LIMITS = {}
 LOCK = threading.Lock()
 WAKE = threading.Condition()
@@ -41,6 +42,19 @@ CREATE INDEX IF NOT EXISTS message_target ON messages(target,id);
 CREATE INDEX IF NOT EXISTS receipt_user ON receipts(uid,mid);
 """
 def now(): return int(time.time())
+@lru_cache(maxsize=4)
+def apk_digest(path,size,mtime_ns):
+    h=hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda:f.read(65536),b""):
+            h.update(chunk)
+    return h.hexdigest()
+def version_info():
+    result={"version":VERSION,"version_code":VERSION_CODE,"apk_available":False,"min_android":8}
+    if APK.is_file():
+        stat=APK.stat()
+        result.update(apk_available=True,apk_sha256=apk_digest(APK,stat.st_size,stat.st_mtime_ns),apk_size=stat.st_size)
+    return result
 def digest(value): return hashlib.sha256(value.encode()).hexdigest()
 def password_hash(value, salt=None):
     salt = salt or secrets.token_hex(16)
@@ -169,7 +183,7 @@ class Handler(BaseHTTPRequestHandler):
         with APK.open("rb") as f:
             self.send_response(200)
             self.send_header("Content-Type","application/vnd.android.package-archive")
-            self.send_header("Content-Disposition",'attachment; filename="FamilyChat.apk"')
+            self.send_header("Content-Disposition",f'attachment; filename="FamilyChat-{VERSION}.apk"')
             self.send_header("Content-Length",str(os.fstat(f.fileno()).st_size))
             self.send_header("X-Content-Type-Options","nosniff")
             self.send_header("Cache-Control","no-store")
@@ -181,7 +195,7 @@ class Handler(BaseHTTPRequestHandler):
     def landing(self):
         content="""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
         <title>FamilyChat</title><style>body{font:16px system-ui,sans-serif;background:#f2f6f5;color:#16302b;margin:0;padding:32px}main{max-width:460px;margin:8vh auto;background:white;padding:32px;border-radius:20px}h1{color:#176b61}a{display:block;background:#176b61;color:white;padding:14px;border-radius:10px;text-align:center;text-decoration:none;font-weight:600}small{color:#45635b}</style>
-        <main><h1>FamilyChat</h1><p>Mensagens privadas para sua família.</p><a href="/download/familychat.apk">Baixar aplicativo Android</a><p>Android 8 ou superior. Para criar uma conta, solicite um convite ao responsável pela família.</p><small>Versão 0.15.0. Instalação direta, fora da Play Store.</small></main></html>""".encode()
+        <main><h1>FamilyChat</h1><p>Mensagens privadas para sua família.</p><a href="/download/familychat.apk">Baixar aplicativo Android</a><p>Android 8 ou superior. Para criar uma conta, solicite um convite ao responsável pela família.</p><small>Versão @VERSION@. Instalação direta, fora da Play Store.</small><p><small>Para atualizar, instale sobre a versão anterior. <a href="/v1/version">Informações e SHA-256 do APK</a></small></p></main></html>""".replace("@VERSION@",VERSION).encode()
         self.send_response(200)
         self.send_header("Content-Type","text/html; charset=utf-8")
         self.send_header("Content-Length",str(len(content)))
@@ -195,7 +209,10 @@ class Handler(BaseHTTPRequestHandler):
         try: size=int(self.headers.get("Content-Length","0"))
         except ValueError: raise Problem(400,"Dados inválidos")
         require(0<size<=limit,413,"Mensagem muito grande")
-        try: value=json.loads(self.rfile.read(size))
+        try:
+            value=json.loads(self.rfile.read(size).decode("utf-8"))
+            # Reject invalid Unicode, including escaped unpaired surrogates.
+            json.dumps(value,ensure_ascii=False).encode("utf-8")
         except (ValueError,UnicodeError): raise Problem(400,"JSON inválido")
         require(isinstance(value,dict))
         return value
@@ -213,7 +230,7 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/" and method=="GET": return self.landing()
             if path=="/download/familychat.apk" and method=="GET": return self.download()
             if path=="/v1/version" and method=="GET":
-                return self.send_json(200,{"version":VERSION,"version_code":VERSION_CODE,"apk_available":APK.is_file()})
+                return self.send_json(200,version_info())
             if path=="/health" and method=="GET":
                 with db() as c: c.execute("SELECT 1")
                 return self.send_json(200,{"status":"ok","version":VERSION})
@@ -387,6 +404,8 @@ class Handler(BaseHTTPRequestHandler):
                     if target: require(c.execute("SELECT id FROM accounts WHERE id=?",(target,)).fetchone() is not None,404,"Contato não encontrado")
                     result={"messages":message_rows(c,uid,target)}
                 elif path=="/v1/ack" and method=="POST":
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
                     ids=data.get("ids")
                     require(isinstance(ids,list) and len(ids)<=100)
                     seen=data.get("seen",False)
@@ -415,29 +434,34 @@ class Handler(BaseHTTPRequestHandler):
                         require((kind=="image" and attachment.startswith(b"\xff\xd8\xff") and attachment.endswith(b"\xff\xd9")) or (kind=="audio" and len(attachment)>12 and attachment[4:8]==b"ftyp"),400,"Formato de mídia inválido")
                         body="📷 Imagem" if kind=="image" else "🎤 Mensagem de voz"
                     require(target!=uid and isinstance(body,str) and 1<=len(body.strip())<=4000 and type(important) is bool and isinstance(client,str) and 8<=len(client)<=64)
+                    if reply is not None: integer(reply,1)
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
+                    previous=c.execute("""SELECT m.id,m.target,m.body,m.important,m.reply,a.kind,a.content
+                        FROM messages m LEFT JOIN attachments a ON a.mid=m.id WHERE m.sender=? AND m.client_id=?""",(uid,client)).fetchone()
+                    if previous is not None:
+                        require((previous["target"],previous["body"],previous["important"],previous["reply"],previous["kind"],previous["content"])==
+                                (target,body.strip(),int(important),reply,kind,attachment),409,"Identificador de envio já utilizado")
+                        return self.send_json(200,{"id":previous["id"]})
                     recipients=[r[0] for r in c.execute("SELECT id FROM accounts WHERE id!=? AND (?=0 OR id=?) AND id NOT IN (SELECT uid FROM disabled_accounts)",(uid,target,target))]
                     require(bool(recipients),404,"Nenhum destinatário")
                     if reply is not None:
-                        integer(reply,1)
                         parent=c.execute("SELECT m.sender,m.target,m.important,r.replied FROM messages m JOIN receipts r ON r.mid=m.id WHERE r.uid=? AND m.id=?",(uid,reply)).fetchone()
                         require(parent is not None and (parent["target"]==0 and target==0 or parent["target"]==uid and target==parent["sender"]),403,"Resposta inválida")
                     if quick:
                         require(reply is not None and parent["important"]==1 and not important and kind is None and body.strip() in ("Estou bem 👍","OK 👍","Já vou","Estou ocupado"),400,"Resposta rápida inválida")
-                    previous=c.execute("SELECT id FROM messages WHERE sender=? AND client_id=?",(uid,client)).fetchone()
-                    if previous: mid=previous["id"]
-                    else:
-                        if quick: require(parent["replied"]==0,409,"Este pedido já foi respondido")
-                        if attachment is not None:
-                            used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
-                            require(used+len(attachment)<=128*1048576,413,"Armazenamento de mídias cheio")
-                        mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,?,?,?,?)",(uid,target,body.strip(),int(important),reply,now(),client)).lastrowid
-                        if attachment is not None: c.execute("INSERT INTO attachments VALUES(?,?,?)",(mid,kind,attachment))
-                        c.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)",[(mid,r) for r in recipients])
-                        if reply is not None: c.execute("UPDATE receipts SET replied=CASE WHEN replied=0 THEN ? ELSE replied END,seen=MAX(seen,?),delivered=MAX(delivered,?) WHERE uid=? AND mid=?",(now(),now(),now(),uid,reply))
+                    if quick: require(parent["replied"]==0,409,"Este pedido já foi respondido")
+                    if attachment is not None:
+                        used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
+                        require(used+len(attachment)<=128*1048576,413,"Armazenamento de mídias cheio")
+                    mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,?,?,?,?)",(uid,target,body.strip(),int(important),reply,now(),client)).lastrowid
+                    if attachment is not None: c.execute("INSERT INTO attachments VALUES(?,?,?)",(mid,kind,attachment))
+                    c.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)",[(mid,r) for r in recipients])
+                    if reply is not None: c.execute("UPDATE receipts SET replied=CASE WHEN replied=0 THEN ? ELSE replied END,seen=MAX(seen,?),delivered=MAX(delivered,?) WHERE uid=? AND mid=?",(now(),now(),now(),uid,reply))
                     result={"id":mid}
                 elif path=="/v1/logout" and method=="POST":
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
                     c.execute("DELETE FROM sessions WHERE digest=?",(digest(self.headers["Authorization"][7:]),))
                     result={"ok":True}
                 else: raise Problem(404,"Rota não encontrada")

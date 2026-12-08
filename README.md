@@ -8,7 +8,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8 ou superior">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-0.15.0-087b66" alt="Versão 0.15.0">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-1.0.0-087b66" alt="Versão 1.0.0">
   <img src="https://img.shields.io/badge/tema-dark-17272d" alt="Tema escuro">
   <img src="https://img.shields.io/badge/acesso-por%20convite-7626c9" alt="Acesso por convite">
 </p>
@@ -73,6 +73,8 @@ O acesso é restrito a contas cadastradas por convite. O aplicativo é nativo pa
 A distribuição é direta, fora da Google Play. Para atualizar, baixe o APK no mesmo endereço e instale sobre a versão anterior, sem desinstalar o aplicativo.
 
 No aplicativo, use **⋮ → Configurações → Verificar atualização do aplicativo**. A instalação continua sendo confirmada pelo Android. O APK é assinado com a mesma chave das versões anteriores.
+
+Versão oficial 1.0.0: [informações de distribuição e SHA-256](https://familychat.dataevo.com.br/v1/version). Instale sobre a versão anterior. O histórico de versões e as verificações realizadas estão em [Operação](docs/OPERACAO.md) e [Estabilidade](docs/ESTABILIDADE.md).
 
 ## Como criar uma conta
 

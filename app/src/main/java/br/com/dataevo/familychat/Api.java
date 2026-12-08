@@ -27,6 +27,7 @@ final class Api {
         Cipher cp=Cipher.getInstance("AES/GCM/NoPadding");cp.init(Cipher.ENCRYPT_MODE,key());
         String value=Base64.encodeToString(cp.getIV(),Base64.NO_WRAP)+":"+Base64.encodeToString(cp.doFinal(token.getBytes(StandardCharsets.UTF_8)),Base64.NO_WRAP);
         if(!prefs(c).edit().putString("session",value).putLong("uid",uid).remove("session_admin").remove("cursor").commit())throw new IOException("Não foi possível salvar a sessão");
+        c.getSystemService(android.app.NotificationManager.class).cancelAll();
     }
     static synchronized String token(Context c){
         try{String v=prefs(c).getString("session","");if(v.isEmpty())return "";String[] a=v.split(":");
@@ -34,7 +35,9 @@ final class Api {
             return new String(cp.doFinal(Base64.decode(a[1],Base64.NO_WRAP)),StandardCharsets.UTF_8);
         }catch(Exception e){return "";}
     }
-    static synchronized void clear(Context c){LocalHistory.clear(c);prefs(c).edit().remove("session").remove("uid").remove("session_admin").remove("cursor").apply();}
+    static synchronized void clear(Context c){LocalHistory.clear(c);prefs(c).edit().remove("session").remove("uid").remove("session_admin").remove("cursor").commit();c.getSystemService(android.app.NotificationManager.class).cancelAll();}
+    static synchronized boolean clearIfCurrent(Context c,String session){if(session.isEmpty()||!session.equals(token(c)))return false;clear(c);return true;}
+    static synchronized boolean saveCursor(Context c,String session,long cursor){if(session.isEmpty()||!session.equals(token(c)))return false;return prefs(c).edit().putLong("cursor",cursor).commit();}
     static synchronized void cacheRole(Context c,String session,boolean admin){if(!session.isEmpty()&&session.equals(token(c)))prefs(c).edit().putBoolean("session_admin",admin).apply();}
     static boolean isAdmin(Context c){return prefs(c).getBoolean("session_admin",false);}
     static String reminderKey(Context c){return "repeat_requests_"+prefs(c).getLong("uid",0);}

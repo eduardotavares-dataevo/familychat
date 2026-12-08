@@ -17,7 +17,7 @@ import android.widget.*;
 import org.json.*;
 
 public class MessageService extends Service {
-    volatile boolean running;Thread worker; final Handler main=new Handler(Looper.getMainLooper());View overlay;WindowManager wm;
+    volatile boolean running;volatile String serviceSession="";Thread worker; final Handler main=new Handler(Looper.getMainLooper());View overlay;WindowManager wm;
     private static MessageService active;
     private final java.util.concurrent.ExecutorService reminders=java.util.concurrent.Executors.newSingleThreadExecutor();
     private long generation=0,overlayTarget=-1,overlayMid=0;
@@ -26,7 +26,7 @@ public class MessageService extends Service {
     static void foreground(){MessageService s=active;if(s!=null){s.generation++;s.main.removeCallbacks(s.recheck);s.removeOverlay();}}
     static void background(){MessageService s=active;if(s!=null)s.scheduleRecheck(1500);}
     static void sent(long target){MessageService s=active;if(s!=null){s.generation++;if(s.overlayTarget==target)s.removeOverlay();s.scheduleRecheck(1500);}}
-    boolean canAlert(){return running&&!MainActivity.visible&&Api.prefs(this).getBoolean("background",false)&&Settings.canDrawOverlays(this)&&!getSystemService(KeyguardManager.class).isKeyguardLocked()&&getSystemService(PowerManager.class).isInteractive();}
+    boolean canAlert(){return running&&!serviceSession.isEmpty()&&serviceSession.equals(Api.token(this))&&!MainActivity.visible&&Api.prefs(this).getBoolean("background",false)&&Settings.canDrawOverlays(this)&&!getSystemService(KeyguardManager.class).isKeyguardLocked()&&getSystemService(PowerManager.class).isInteractive();}
     String dismissedKey(){return "dismissed_requests_"+Api.prefs(this).getLong("uid",0);}
     boolean dismissed(long id){return Api.prefs(this).getStringSet(dismissedKey(),java.util.Collections.emptySet()).contains(Long.toString(id));}
     String alertKey(long id){return "request_alert_"+Api.prefs(this).getLong("uid",0)+"_"+id;}
@@ -45,7 +45,7 @@ public class MessageService extends Service {
         if(!canAlert()||overlay!=null||(onlyId==0&&!repeatEnabled()))return;
         final long ticket=++generation;final String session=Api.token(this);
         reminders.execute(()->{try{
-            JSONArray pending=Api.call(this,"/v1/pending-replies",null,true).getJSONArray("pending");
+            JSONArray pending=Api.callSession(this,"/v1/pending-replies",null,session).getJSONArray("pending");
             main.post(()->{if(ticket!=generation||!canAlert()||overlay!=null||!session.equals(Api.token(this)))return;
                 long now=System.currentTimeMillis(),wait=Long.MAX_VALUE;
                 for(int i=0;i<pending.length();i++){
@@ -71,7 +71,7 @@ public class MessageService extends Service {
         nm.createNotificationChannel(new NotificationChannel(NORMAL,"Mensagens",NotificationManager.IMPORTANCE_DEFAULT));
         NotificationChannel urgent=new NotificationChannel(IMPORTANT,"Solicitações de resposta",NotificationManager.IMPORTANCE_HIGH);urgent.enableVibration(true);urgent.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);nm.createNotificationChannel(urgent);
     }
-    PendingIntent open(JSONObject e){long mid=e.optLong("id"),dest=e.optLong("target")==0?0:e.optLong("sender");Intent i=new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_SINGLE_TOP|Intent.FLAG_ACTIVITY_CLEAR_TOP);if(mid>0)i.putExtra("target",dest).putExtra("reply",mid).putExtra("name",dest==0?"Família":e.optString("sender_name"));return PendingIntent.getActivity(this,(int)(mid&0x7fffffff),i,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);}
+    PendingIntent open(JSONObject e){long mid=e.optLong("id"),dest=e.optLong("target")==0?0:e.optLong("sender"),uid=Api.prefs(this).getLong("uid",0);Intent i=new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_SINGLE_TOP|Intent.FLAG_ACTIVITY_CLEAR_TOP);if(mid>0)i.setData(android.net.Uri.parse("familychat://message/"+uid+"/"+mid)).putExtra("uid",uid).putExtra("target",dest).putExtra("reply",mid).putExtra("name",dest==0?"Família":e.optString("sender_name"));return PendingIntent.getActivity(this,(int)(mid&0x7fffffff),i,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);}
     static final String QUICK_ACTION="br.com.dataevo.familychat.QUICK_REPLY";
     PendingIntent quickIntent(JSONObject e,int index){
         long mid=e.optLong("id"),dest=e.optLong("target")==0?0:e.optLong("sender"),uid=Api.prefs(this).getLong("uid",0);
@@ -102,19 +102,23 @@ public class MessageService extends Service {
     }
     int notificationId(long mid){return (int)(mid%2147483600)+10;}
     @Override public int onStartCommand(Intent i,int flags,int id){
-        if(Api.token(this).isEmpty()||!Api.prefs(this).getBoolean("background",false)){stopSelf();return START_NOT_STICKY;}
+        final String session=Api.token(this);
+        if(session.isEmpty()||!Api.prefs(this).getBoolean("background",false)){stopSelf();return START_NOT_STICKY;}
         Notification n=new Notification.Builder(this,CONNECTION).setSmallIcon(R.drawable.ic_familychat_notification).setLargeIcon(notificationLogo()).setColor(0xff7626c9).setContentTitle("FamilyChat conectado").setContentText("Toque para abrir ou desativar a conexão").setContentIntent(open(new JSONObject())).setOngoing(true).setVisibility(Notification.VISIBILITY_SECRET).build();startForeground(1,n);
-        if(!running){running=true;worker=new Thread(this::loop,"FamilyChatMessages");worker.start();scheduleRecheck(1500);}
+        if(!running||!session.equals(serviceSession)){if(worker!=null)worker.interrupt();generation++;removeOverlay();serviceSession=session;running=true;worker=new Thread(()->loop(session),"FamilyChatMessages");worker.start();scheduleRecheck(1500);}
         if(i!=null&&QUICK_ACTION.equals(i.getAction()))sendQuick(i.getLongExtra("uid",0),i.getLongExtra("mid",0),i.getLongExtra("dest",-1),i.getIntExtra("index",-1));
         return START_NOT_STICKY;
     }
-    void loop(){long cursor=Api.prefs(this).getLong("cursor",0);long delay=1000;
-        while(running&&!Thread.currentThread().isInterrupted()){
-            try{Outbox.kick(this);JSONArray a=Api.call(this,"/v1/events?after="+cursor,null,true).getJSONArray("events");JSONArray ids=new JSONArray();
-                for(int i=0;i<a.length();i++){JSONObject e=a.getJSONObject(i);long mid=e.getLong("id");ids.put(mid);if(!MainActivity.visible)main.post(()->notifyMessage(e));cursor=Math.max(cursor,mid);}
-                if(ids.length()>0){Api.call(this,"/v1/ack",Api.obj("ids",ids,"seen",false),true);Api.prefs(this).edit().putLong("cursor",cursor).apply();}
+    boolean currentSession(String session){return running&&session.equals(serviceSession)&&session.equals(Api.token(this));}
+    void loop(String session){long cursor=Api.prefs(this).getLong("cursor",0);long delay=1000;
+        while(currentSession(session)&&!Thread.currentThread().isInterrupted()){
+            try{Outbox.kick(this);JSONArray a=Api.callSession(this,"/v1/events?after="+cursor,null,session).getJSONArray("events");JSONArray ids=new JSONArray();
+                if(!currentSession(session))return;
+                long next=cursor;
+                for(int i=0;i<a.length();i++){JSONObject e=a.getJSONObject(i);long mid=e.getLong("id");ids.put(mid);if(!MainActivity.visible)main.post(()->{if(currentSession(session)&&!MainActivity.visible)notifyMessage(e);});next=Math.max(next,mid);}
+                if(ids.length()>0){Api.callSession(this,"/v1/ack",Api.obj("ids",ids,"seen",false),session);if(!currentSession(session)||!Api.saveCursor(this,session,next))return;cursor=next;}
                 delay=1000;
-            }catch(Exception e){if(e instanceof Api.Failure&&((Api.Failure)e).status==401){main.post(this::stopSelf);return;}try{Thread.sleep(delay);}catch(InterruptedException x){return;}delay=Math.min(60000,delay*2);}
+            }catch(Exception e){if(e instanceof Api.Failure&&((Api.Failure)e).status==401){main.post(()->{if(currentSession(session)){Api.clearIfCurrent(this,session);stopSelf();}});return;}try{Thread.sleep(delay);}catch(InterruptedException x){return;}delay=Math.min(60000,delay*2);}
         }
     }
     void notifyMessage(JSONObject e){if(!running)return;boolean urgent=e.optInt("important")!=0;int id=notificationId(e.optLong("id"));
