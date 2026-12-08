@@ -1,0 +1,38 @@
+# Histórico de versões do FamilyChat
+
+Este histórico resume as melhorias e correções de cada versão publicada. Os detalhes técnicos de testes e implantação estão em [docs/OPERACAO.md](docs/OPERACAO.md).
+
+## [1.0.4] - 2026-12-08
+
+- Adicionada a opção **Sobre** para todos os perfis no Android, com logomarca, versão instalada e data de lançamento, inclusive sem internet.
+- Restabelecidas as restrições de segurança e recursos do contêiner.
+- Validação: 15 testes Python, 36 verificações Java, compilação e lint de release; APK assinado, backup e download HTTPS verificados.
+- Pendente: teste visual da nova tela em Android.
+
+## [1.0.3] - 2026-12-08
+
+- Adicionado aplicativo web instalável (PWA) para iPhone e iPad, usando as mesmas contas e conversas do Android.
+- Incluídos manifesto, ícones, instruções de instalação e proteção de sessão web.
+- Validação: 15 testes Python, 36 verificações Java, sintaxe JavaScript, compilação e lint de release; arquivos web e APK verificados via HTTPS.
+- Pendentes: teste em iPhone físico, notificações push em segundo plano, gravação de voz integrada e fila offline persistente no PWA.
+
+## [1.0.2] - 2026-12-08
+
+- Busca integrada ao chat com destaque do termo, contador e setas de navegação entre ocorrências, incluindo mensagens antigas.
+- Validação: 14 testes Python, 36 verificações Java, compilação e lint de release; APK, backup e publicação verificados.
+- Pendente: teste visual da barra de busca em Android.
+
+## [1.0.1] - 2026-12-08
+
+- Resultados da busca passaram a abrir a mensagem correspondente com destaque e histórico ao redor, mesmo fora das 100 mensagens recentes.
+- A atualização periódica preserva a posição durante a consulta, e o retorno ao histórico recente é explícito.
+- Validação: 14 testes Python, 36 verificações Java, compilação e lint de release; APK, backup e publicação verificados.
+- Pendente: teste visual do fluxo de busca em Android.
+
+## [1.0.0] - 2026-12-08
+
+- Reforçado o isolamento de notificações, consultas e mídias entre sessões e o encerramento após revogação.
+- Corrigidas duplicações de envio, compatibilidade com teclado e ações de toque.
+- Adicionadas informações verificáveis de distribuição e backup externo criptografado.
+- Validação: 13 testes Python, 36 verificações Java, compilação e lint de release; fluxos principais em emulador, backup e download HTTPS verificados.
+- Pendentes: teste físico, TalkBack, auditoria independente e validação completa da interface de recuperação.
