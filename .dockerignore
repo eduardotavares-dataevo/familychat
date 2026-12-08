@@ -2,5 +2,8 @@
 !Dockerfile
 !server/
 !server/server.py
+!server/backup.py
+!server/web/
+!server/web/**
 !release/
 !release/familychat.apk

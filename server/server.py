@@ -10,21 +10,32 @@ import re
 import secrets
 import sqlite3
 import threading
+import queue
 import time
 from functools import lru_cache
 from collections import defaultdict
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import SimpleCookie, CookieError
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "1.0.0"
-VERSION_CODE = 100
+VERSION = "1.0.6"
+VERSION_CODE = 106
+WEB = Path(__file__).resolve().parent / "web"
+WEB_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
+             "/app/": ("app.html", "text/html; charset=utf-8"),
+             "/app/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+             "/app/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
+             "/app/app.js": ("app.js", "text/javascript; charset=utf-8"),
+             "/app/style.css": ("style.css", "text/css; charset=utf-8"),
+             **{f"/app/icon-{n}.png": (f"icon-{n}.png", "image/png") for n in (180,192,512)}}
 LIMITS = {}
 LOCK = threading.Lock()
 WAKE = threading.Condition()
+PUSH_QUEUE = queue.Queue(maxsize=500)
 EMAIL = re.compile(r"[^\s@]+@[^\s@]+\.[^\s@]+\Z")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts(id INTEGER PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, password TEXT NOT NULL);
@@ -38,9 +49,78 @@ CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY, uid INTEGER NOT NUL
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL REFERENCES accounts(id), target INTEGER NOT NULL, body TEXT NOT NULL, important INTEGER NOT NULL, reply INTEGER REFERENCES messages(id), created INTEGER NOT NULL, client_id TEXT NOT NULL, UNIQUE(sender,client_id));
 CREATE TABLE IF NOT EXISTS receipts(mid INTEGER REFERENCES messages(id), uid INTEGER REFERENCES accounts(id), delivered INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0, replied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(mid,uid));
 CREATE TABLE IF NOT EXISTS attachments(mid INTEGER PRIMARY KEY REFERENCES messages(id), kind TEXT NOT NULL CHECK(kind IN ('image','audio')), content BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS push_keys(id INTEGER PRIMARY KEY CHECK(id=1), pem TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS push_subscriptions(endpoint TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(digest) ON DELETE CASCADE, p256dh TEXT NOT NULL, auth TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS push_session ON push_subscriptions(session);
 CREATE INDEX IF NOT EXISTS message_target ON messages(target,id);
 CREATE INDEX IF NOT EXISTS receipt_user ON receipts(uid,mid);
 """
+def valid_push_endpoint(endpoint):
+    if not isinstance(endpoint,str) or len(endpoint)>2048 or any(ord(x)<33 for x in endpoint): return False
+    try:
+        u=urlsplit(endpoint)
+        host=u.hostname or ""
+        return (u.scheme=="https" and u.port in (None,443) and not u.username and not u.password
+                and not u.fragment and bool(u.path.strip("/"))
+                and (host.endswith(".push.apple.com") or host=="push.apple.com" or host=="fcm.googleapis.com" or host=="updates.push.services.mozilla.com"))
+    except ValueError: return False
+
+def push_key(c):
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import serialization
+    row=c.execute("SELECT pem FROM push_keys WHERE id=1").fetchone()
+    if row:
+        key=serialization.load_pem_private_key(row["pem"].encode(),password=None)
+    else:
+        key=ec.generate_private_key(ec.SECP256R1())
+        pem=key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()).decode()
+        c.execute("INSERT INTO push_keys VALUES(1,?)",(pem,))
+    pub=key.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.UncompressedPoint)
+    return base64.urlsafe_b64encode(pub).decode().rstrip("=")
+
+def unread_count(c,uid):
+    return c.execute("SELECT COUNT(*) FROM receipts WHERE uid=? AND seen=0",(uid,)).fetchone()[0]
+
+def push_worker():
+    from pywebpush import webpush, WebPushException
+    import requests
+    class NoRedirect(requests.Session):
+        def request(self,*args,**kwargs):
+            kwargs["allow_redirects"]=False
+            return super().request(*args,**kwargs)
+    while True:
+        mid=PUSH_QUEUE.get()
+        try:
+            with db() as c:
+                key=c.execute("SELECT pem FROM push_keys WHERE id=1").fetchone()
+                rows=c.execute("""SELECT p.*,m.important,s.uid FROM push_subscriptions p
+                    JOIN sessions s ON s.digest=p.session JOIN receipts r ON r.uid=s.uid
+                    JOIN messages m ON m.id=r.mid WHERE r.mid=? AND s.expires>? AND r.seen=0
+                    AND s.uid NOT IN (SELECT uid FROM disabled_accounts)""",(mid,now())).fetchall()
+            if not key: continue
+            # pywebpush expects a base64url DER key or a PEM filename.
+            from cryptography.hazmat.primitives import serialization
+            private=serialization.load_pem_private_key(key["pem"].encode(),password=None)
+            encoded=base64.urlsafe_b64encode(private.private_bytes(serialization.Encoding.DER,serialization.PrivateFormat.PKCS8,serialization.NoEncryption())).decode()
+            for r in rows:
+                if not valid_push_endpoint(r["endpoint"]): continue
+                with db() as c:
+                    active=c.execute("SELECT 1 FROM push_subscriptions p JOIN sessions s ON s.digest=p.session JOIN receipts r ON r.uid=s.uid WHERE p.endpoint=? AND p.session=? AND s.expires>? AND r.mid=? AND r.seen=0 AND s.uid NOT IN (SELECT uid FROM disabled_accounts)",(r["endpoint"],r["session"],now(),mid)).fetchone()
+                    count=unread_count(c,r["uid"]) if active else 0
+                if not active: continue
+                try:
+                    with NoRedirect() as transport:
+                        webpush(subscription_info={"endpoint":r["endpoint"],"keys":{"p256dh":r["p256dh"],"auth":r["auth"]}},
+                            data=json.dumps({"important":bool(r["important"]),"unread":count,"mid":mid,"uid":r["uid"]}),vapid_private_key=encoded,
+                            vapid_claims={"sub":"https://familychat.dataevo.com.br/"},ttl=300,timeout=8,requests_session=transport)
+                except WebPushException as e:
+                    if e.response is not None and e.response.status_code in (404,410):
+                        with db() as c: c.execute("DELETE FROM push_subscriptions WHERE endpoint=? AND session=?",(r["endpoint"],r["session"]))
+                    else: print("FamilyChat: push recusado pelo provedor",flush=True)
+                except Exception: print("FamilyChat: falha de transporte push",flush=True)
+        except Exception: print("FamilyChat: falha na fila push",flush=True)
+        finally: PUSH_QUEUE.task_done()
+
 def now(): return int(time.time())
 @lru_cache(maxsize=4)
 def apk_digest(path,size,mtime_ns):
@@ -121,7 +201,7 @@ def require(ok,status=400,message="Dados inválidos"):
 def integer(value, minimum=0):
     require(type(value) is int and value>=minimum and value<2**63)
     return value
-def message_rows(c,uid,target,query=None):
+def message_rows(c,uid,target,query=None,anchor=None,newer=False):
     if target==0:
         where="m.target=0 AND (m.sender=? OR r.uid=?)"
         args=(uid,uid)
@@ -131,6 +211,11 @@ def message_rows(c,uid,target,query=None):
     if query is not None:
         where=f"({where}) AND instr(casefold(m.body),casefold(?))>0"
         args=(*args,query)
+    if anchor is not None:
+        where=f"({where}) AND m.id {'>' if newer else '<='} ?"
+        args=(*args,anchor)
+    order="ASC" if newer else "DESC"
+    limit=50 if anchor is not None else 100
     rows=c.execute(f"""SELECT m.*,a.name AS sender_name,
       (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id) AS recipients,
@@ -141,8 +226,8 @@ def message_rows(c,uid,target,query=None):
       (SELECT substr(p.body,1,160) FROM messages p WHERE p.id=m.reply AND
         (p.sender=? OR EXISTS(SELECT 1 FROM receipts pr WHERE pr.mid=p.id AND pr.uid=?))) AS reply_preview
       FROM messages m JOIN accounts a ON a.id=m.sender LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
-      WHERE {where} ORDER BY m.id DESC LIMIT 100""",(uid,uid,uid,*args)).fetchall()
-    return [dict(r) for r in reversed(rows)]
+      WHERE {where} ORDER BY m.id {order} LIMIT {limit}""",(uid,uid,uid,*args)).fetchall()
+    return [dict(r) for r in (rows if newer else reversed(rows))]
 def conversations(c,uid):
     contacts=[{"id":0,"name":"Família"}]+[dict(r) for r in c.execute("SELECT id,name FROM accounts WHERE id!=? AND id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY name",(uid,))]
     for contact in contacts:
@@ -176,6 +261,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length",str(len(content)))
         self.send_header("Cache-Control","no-store")
         self.send_header("X-Content-Type-Options","nosniff")
+        if getattr(self,"web_cookie",None) is not None:
+            self.send_header("Set-Cookie",self.web_cookie)
         self.end_headers()
         self.wfile.write(content)
     def download(self):
@@ -192,15 +279,14 @@ class Handler(BaseHTTPRequestHandler):
                 chunk=f.read(65536)
                 if not chunk: break
                 self.wfile.write(chunk)
-    def landing(self):
-        content="""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-        <title>FamilyChat</title><style>body{font:16px system-ui,sans-serif;background:#f2f6f5;color:#16302b;margin:0;padding:32px}main{max-width:460px;margin:8vh auto;background:white;padding:32px;border-radius:20px}h1{color:#176b61}a{display:block;background:#176b61;color:white;padding:14px;border-radius:10px;text-align:center;text-decoration:none;font-weight:600}small{color:#45635b}</style>
-        <main><h1>FamilyChat</h1><p>Mensagens privadas para sua família.</p><a href="/download/familychat.apk">Baixar aplicativo Android</a><p>Android 8 ou superior. Para criar uma conta, solicite um convite ao responsável pela família.</p><small>Versão @VERSION@. Instalação direta, fora da Play Store.</small><p><small>Para atualizar, instale sobre a versão anterior. <a href="/v1/version">Informações e SHA-256 do APK</a></small></p></main></html>""".replace("@VERSION@",VERSION).encode()
+    def web_file(self,path):
+        name,mime=WEB_FILES[path]
+        content=(WEB/name).read_bytes()
         self.send_response(200)
-        self.send_header("Content-Type","text/html; charset=utf-8")
+        self.send_header("Content-Type",mime)
         self.send_header("Content-Length",str(len(content)))
         self.send_header("X-Content-Type-Options","nosniff")
-        self.send_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         self.send_header("Cache-Control","no-store")
         self.end_headers()
         self.wfile.write(content)
@@ -216,18 +302,31 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,UnicodeError): raise Problem(400,"JSON inválido")
         require(isinstance(value,dict))
         return value
-    def auth(self,c):
+    def auth_token(self):
         value=self.headers.get("Authorization","")
+        if not value and self.headers.get("X-FamilyChat-Web")=="1":
+            try:
+                cookie=SimpleCookie(self.headers.get("Cookie",""))
+                if "__Secure-familychat" in cookie: value="Bearer "+cookie["__Secure-familychat"].value
+            except CookieError: pass
         require(value.startswith("Bearer ") and len(value)<100,401,"Entre novamente")
-        row=c.execute("SELECT uid FROM sessions WHERE digest=? AND expires>? AND uid NOT IN (SELECT uid FROM disabled_accounts)",(digest(value[7:]),now())).fetchone()
+        return value[7:]
+    def auth(self,c):
+        row=c.execute("SELECT uid FROM sessions WHERE digest=? AND expires>? AND uid NOT IN (SELECT uid FROM disabled_accounts)",(digest(self.auth_token()),now())).fetchone()
         require(row is not None,401,"Entre novamente")
+        expected=self.headers.get("X-FamilyChat-Uid")
+        if expected is not None: require(expected==str(row["uid"]),401,"Sessão alterada. Entre novamente.")
         return row["uid"]
     def do_GET(self): self.handle_api("GET")
     def do_POST(self): self.handle_api("POST")
     def handle_api(self,method):
         try:
             path=urlsplit(self.path).path
-            if path=="/" and method=="GET": return self.landing()
+            if path in WEB_FILES and method=="GET": return self.web_file(path)
+            if path=="/app" and method=="GET":
+                self.send_response(302); self.send_header("Location","/app/"); self.end_headers(); return
+            if self.headers.get("X-FamilyChat-Web")=="1":
+                require(self.headers.get("Sec-Fetch-Site") in (None,"same-origin","none"),403,"Origem inválida")
             if path=="/download/familychat.apk" and method=="GET": return self.download()
             if path=="/v1/version" and method=="GET":
                 return self.send_json(200,version_info())
@@ -278,6 +377,8 @@ class Handler(BaseHTTPRequestHandler):
                         actual=password_hash(pw,stored.split(":")[0])
                         require(row is not None and hmac.compare_digest(stored,actual),401,"E-mail ou senha inválidos")
                         result=issue(c,row["id"])
+                if self.headers.get("X-FamilyChat-Web")=="1":
+                    self.web_cookie="__Secure-familychat="+result.pop("token")+"; Path=/v1; Secure; HttpOnly; SameSite=Strict; Max-Age=2592000"
                 return self.send_json(200,result)
             with db() as c:
                 uid=self.auth(c)
@@ -302,11 +403,35 @@ class Handler(BaseHTTPRequestHandler):
             with db() as c:
                 self.auth(c)
                 if path=="/v1/me" and method=="GET":
-                    result={"admin":is_admin(c,uid)}
+                    result={"admin":is_admin(c,uid),"uid":uid}
+                elif path=="/v1/unread" and method=="GET":
+                    result={"unread":unread_count(c,uid)}
+                elif path=="/v1/push/key" and method=="GET":
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    result={"key":push_key(c)}
+                elif path=="/v1/push/subscribe" and method=="POST":
+                    require(self.headers.get("X-FamilyChat-Web")=="1",403,"Disponível para o aplicativo web")
+                    endpoint=data.get("endpoint"); keys=data.get("keys")
+                    require(valid_push_endpoint(endpoint) and isinstance(keys,dict),400,"Assinatura inválida")
+                    def valid_key(value,size):
+                        if not isinstance(value,str) or not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}",value): return False
+                        try: return len(base64.urlsafe_b64decode(value+"="*(-len(value)%4)))==size
+                        except (ValueError,binascii.Error): return False
+                    require(valid_key(keys.get("p256dh"),65) and valid_key(keys.get("auth"),16),400,"Chaves inválidas")
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    session=digest(self.auth_token())
+                    c.execute("DELETE FROM push_subscriptions WHERE session=? AND endpoint!=?",(session,endpoint))
+                    c.execute("INSERT INTO push_subscriptions VALUES(?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,p256dh=excluded.p256dh,auth=excluded.auth",(endpoint,session,keys["p256dh"],keys["auth"]))
+                    result={"ok":True}
+                elif path=="/v1/push/unsubscribe" and method=="POST":
+                    c.execute("DELETE FROM push_subscriptions WHERE endpoint=? AND session=?",(data.get("endpoint"),digest(self.auth_token())))
+                    result={"ok":True}
                 elif path=="/v1/sessions/revoke-others" and method=="POST":
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
-                    c.execute("DELETE FROM sessions WHERE uid=? AND digest!=?",(uid,digest(self.headers["Authorization"][7:])))
+                    c.execute("DELETE FROM sessions WHERE uid=? AND digest!=?",(uid,digest(self.auth_token())))
                     result={"ok":True}
                 elif path=="/v1/password" and method=="POST":
                     old,new=data.get("current"),data.get("password")
@@ -317,7 +442,7 @@ class Handler(BaseHTTPRequestHandler):
                     stored=c.execute("SELECT password FROM accounts WHERE id=?",(uid,)).fetchone()[0]
                     require(hmac.compare_digest(stored,password_hash(old,stored.split(":")[0])),403,"Senha atual incorreta")
                     c.execute("UPDATE accounts SET password=? WHERE id=?",(password_hash(new),uid))
-                    c.execute("DELETE FROM sessions WHERE uid=? AND digest!=?",(uid,digest(self.headers["Authorization"][7:])))
+                    c.execute("DELETE FROM sessions WHERE uid=? AND digest!=?",(uid,digest(self.auth_token())))
                     c.execute("DELETE FROM recovery_codes WHERE uid=?",(uid,))
                     result={"ok":True}
                 elif path.startswith("/v1/admin/"):
@@ -365,7 +490,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif path=="/v1/people" and method=="GET":
                     result={"people":[dict(r) for r in c.execute("SELECT id,name FROM accounts WHERE id!=? AND id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY name",(uid,))]}
                 elif path=="/v1/conversations" and method=="GET":
-                    result={"conversations":conversations(c,uid)}
+                    result={"conversations":conversations(c,uid),"unread":unread_count(c,uid)}
                 elif path=="/v1/pending-replies" and method=="GET":
                     rows=c.execute("""SELECT m.id,m.sender,m.target,m.body,m.important,a.name AS sender_name
                         FROM receipts r JOIN messages m ON m.id=r.mid JOIN accounts a ON a.id=m.sender
@@ -402,7 +527,14 @@ class Handler(BaseHTTPRequestHandler):
                     target=integer(data.get("target"))
                     require(target!=uid)
                     if target: require(c.execute("SELECT id FROM accounts WHERE id=?",(target,)).fetchone() is not None,404,"Contato não encontrado")
-                    result={"messages":message_rows(c,uid,target)}
+                    anchor=data.get("anchor")
+                    if anchor is None:
+                        result={"messages":message_rows(c,uid,target)}
+                    else:
+                        anchor=integer(anchor,1)
+                        older=message_rows(c,uid,target,anchor=anchor)
+                        require(older and older[-1]["id"]==anchor,404,"Mensagem indisponível nesta conversa")
+                        result={"messages":older+message_rows(c,uid,target,anchor=anchor,newer=True)}
                 elif path=="/v1/ack" and method=="POST":
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
@@ -414,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                         integer(mid,1)
                         if seen: c.execute("UPDATE receipts SET delivered=MAX(delivered,?),seen=MAX(seen,?) WHERE uid=? AND mid=?",(now(),now(),uid,mid))
                         else: c.execute("UPDATE receipts SET delivered=MAX(delivered,?) WHERE uid=? AND mid=?",(now(),uid,mid))
-                    result={"ok":True}
+                    result={"ok":True,"unread":unread_count(c,uid)}
                 elif path=="/v1/send" and method=="POST":
                     require(allow("send:"+str(uid),40,60),429,"Muitas mensagens")
                     target=integer(data.get("target"))
@@ -462,11 +594,15 @@ class Handler(BaseHTTPRequestHandler):
                 elif path=="/v1/logout" and method=="POST":
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
-                    c.execute("DELETE FROM sessions WHERE digest=?",(digest(self.headers["Authorization"][7:]),))
+                    c.execute("DELETE FROM sessions WHERE digest=?",(digest(self.auth_token()),))
+                    if self.headers.get("X-FamilyChat-Web")=="1":
+                        self.web_cookie="__Secure-familychat=; Path=/v1; Secure; HttpOnly; SameSite=Strict; Max-Age=0"
                     result={"ok":True}
                 else: raise Problem(404,"Rota não encontrada")
             if path=="/v1/send":
                 with WAKE: WAKE.notify_all()
+                try: PUSH_QUEUE.put_nowait(result["id"])
+                except queue.Full: pass
             self.send_json(200,result)
         except Problem as e: self.send_json(e.status,{"error":e.message})
         except (BrokenPipeError,ConnectionResetError,TimeoutError): pass
@@ -509,6 +645,7 @@ def main():
     init()
     if args.action=="serve":
         threading.Thread(target=backup_loop,args=(args.backup_dir,),daemon=True).start()
+        threading.Thread(target=push_worker,daemon=True).start()
         Server((args.host,args.port),Handler).serve_forever()
     elif args.action in ("invite","invite-admin"):
         mail=email(args.email)

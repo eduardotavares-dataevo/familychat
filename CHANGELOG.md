@@ -2,6 +2,21 @@
 
 Este histórico resume as melhorias e correções de cada versão publicada. Os detalhes técnicos de testes e implantação estão em [docs/OPERACAO.md](docs/OPERACAO.md).
 
+## [1.0.6] - 2026-12-08
+
+- Contador de mensagens não lidas no ícone do PWA, atualizado em segundo plano durante o Web Push e sincronizado com a API durante o uso.
+- Notificações do sistema identificadas por mensagem, com alerta de resposta solicitada e abertura do aplicativo ao tocar; notificações lidas removidas no PWA quando suportado.
+- Mantido o cartão central com respostas rápidas para solicitações de resposta dentro do aplicativo, com diagnóstico de permissão e suporte ao contador.
+- Validação: 17 testes Python, 5 cenários simulados de Service Worker, 36 verificações Java, compilação e lint de release; APK assinado, backup verificado e arquivos publicados conferidos via HTTPS.
+- Pendente: validação real de push, emblema e cartão central em iPhone físico. O iOS não permite sobrepor o cartão personalizado a outros aplicativos.
+
+## [1.0.5] - 2026-12-08
+
+- Interface PWA alinhada ao Android, com cartão central, respostas rápidas, lembretes, busca, gravação de áudio M4A em navegadores compatíveis e fila de envio offline criptografada.
+- Web Push para PWA instalado, mediante autorização no iOS 16.4 ou superior.
+- Validação: 16 testes Python, 36 verificações Java, compilação e lint de release, fluxos do PWA em Chromium com banco isolado, backup e publicação HTTPS.
+- Pendente: validação em iPhone físico e histórico offline completo.
+
 ## [1.0.4] - 2026-12-08
 
 - Adicionada a opção **Sobre** para todos os perfis no Android, com logomarca, versão instalada e data de lançamento, inclusive sem internet.

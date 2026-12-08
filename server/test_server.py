@@ -61,6 +61,81 @@ class FamilyChatTest(unittest.TestCase):
         self.assertEqual(self.call("/v1/logout",{},tb)[0],200)
         self.assertEqual(self.call("/v1/people",token=tb)[0],401)
 
+    def test_unread_badge_is_account_scoped_and_clears_after_read(self):
+        a,ta=self.account("badge-a@example.com","A")
+        b,tb=self.account("badge-b@example.com","B")
+        c,tc=self.account("badge-c@example.com","C")
+        self.assertEqual(self.call("/v1/unread")[0],401)
+        direct=self.call("/v1/send",{"target":b,"body":"direct","client_id":"badge-direct-001"},ta)[1]["id"]
+        group=self.call("/v1/send",{"target":0,"body":"group","client_id":"badge-group-001"},ta)[1]["id"]
+        self.assertEqual(self.call("/v1/unread",token=ta)[1],{"unread":0})
+        self.assertEqual(self.call("/v1/unread",token=tb)[1],{"unread":2})
+        self.assertEqual(self.call("/v1/unread",token=tc)[1],{"unread":1})
+        self.assertEqual(self.call("/v1/conversations",token=tb)[1]["unread"],2)
+        self.assertEqual(self.call("/v1/ack",{"ids":[direct],"seen":True},tc)[1]["unread"],1)
+        self.assertEqual(self.call("/v1/ack",{"ids":[direct],"seen":False},tb)[1]["unread"],2)
+        self.assertEqual(self.call("/v1/ack",{"ids":[direct],"seen":True},tb)[1]["unread"],1)
+        self.assertEqual(self.call("/v1/ack",{"ids":[group],"seen":True},tb)[1]["unread"],0)
+        self.assertEqual(self.call("/v1/unread",token=tc)[1],{"unread":1})
+
+    def test_pwa_assets_and_web_session(self):
+        for path,ctype in [("/","text/html"),("/app/","text/html"),("/app/manifest.webmanifest","application/manifest+json"),("/app/sw.js","text/javascript"),("/app/app.js","text/javascript"),("/app/style.css","text/css"),("/app/icon-180.png","image/png"),("/app/icon-192.png","image/png"),("/app/icon-512.png","image/png")]:
+            with urlopen(self.url+path) as r:
+                self.assertEqual(r.status,200)
+                self.assertIn(ctype,r.headers['Content-Type'])
+                self.assertEqual(r.headers['Cache-Control'],'no-store')
+                self.assertIn("script-src 'self'",r.headers['Content-Security-Policy'])
+                self.assertTrue(r.read())
+        with urlopen(self.url+'/app/manifest.webmanifest') as r:
+            manifest=json.load(r)
+            self.assertEqual(manifest['display'],'standalone')
+            self.assertEqual(manifest['start_url'],'/app/')
+        a,ta=self.account('web@example.com','Web')
+        b,tb=self.account('android@example.com','Android')
+        headers={'Content-Type':'application/json','X-FamilyChat-Web':'1','Sec-Fetch-Site':'same-origin'}
+        def web(path,data=None,extra=None):
+            req=Request(self.url+path,data=None if data is None else json.dumps(data).encode(),headers={**headers,**(extra or {})})
+            try:
+                with urlopen(req) as r: return r.status,json.load(r),r.headers
+            except HTTPError as r: return r.code,json.load(r),r.headers
+        status,result,h=web('/v1/login',{'email':'web@example.com','password':'test-password-123'})
+        self.assertEqual(status,200)
+        self.assertNotIn('token',result)
+        cookie=h['Set-Cookie']
+        for flag in ('HttpOnly','Secure','SameSite=Strict','Path=/v1'):
+            self.assertIn(flag,cookie)
+        headers['Cookie']=cookie.split(';')[0]
+        self.assertEqual(web('/v1/me')[1]['uid'],a)
+        self.assertEqual(web('/v1/me',extra={'Sec-Fetch-Site':'cross-site'})[0],403)
+        self.assertEqual(web('/v1/me',extra={'X-FamilyChat-Web':'0'})[0],401)
+        self.assertEqual(web('/v1/send',{'target':b,'body':'Oi do iPhone','client_id':'web-message-001'})[0],200)
+        self.assertEqual(self.call('/v1/history',{'target':a},tb)[1]['messages'][0]['body'],'Oi do iPhone')
+        self.assertEqual(web('/v1/logout',{})[0],200)
+        self.assertEqual(web('/v1/me')[0],401)
+
+    def test_push_subscription_isolation_and_revocation(self):
+        import base64
+        from unittest.mock import patch
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        endpoint="https://web.push.apple.com/Qexample"
+        keys={"p256dh":base64.urlsafe_b64encode(b"\x04"+b"a"*64).decode().rstrip("="),"auth":base64.urlsafe_b64encode(b"b"*16).decode().rstrip("=")}
+        def web(path,data,token,uid=None):
+            headers={"Authorization":"Bearer "+token,"X-FamilyChat-Web":"1","Content-Type":"application/json"}
+            if uid is not None: headers["X-FamilyChat-Uid"]=str(uid)
+            req=Request(self.url+path,data=json.dumps(data).encode() if data is not None else None,headers=headers)
+            try:
+                with urlopen(req) as r: return r.status,json.load(r)
+            except HTTPError as r: return r.code,json.load(r)
+        for bad in ("http://web.push.apple.com/abc","https://web.push.apple.com.evil.test/abc","https://127.0.0.1/abc","https://web.push.apple.com:8443/abc","https://user@web.push.apple.com/abc"):
+            self.assertEqual(web("/v1/push/subscribe",{"endpoint":bad,"keys":keys},ta)[0],400)
+        self.assertEqual(web("/v1/push/subscribe",{"endpoint":endpoint,"keys":keys},ta,b)[0],401)
+        self.assertEqual(web("/v1/push/subscribe",{"endpoint":endpoint,"keys":keys},ta,a)[0],200)
+        self.assertEqual(web("/v1/push/unsubscribe",{"endpoint":endpoint},tb,b)[0],200)
+        with server.db() as c: self.assertEqual(c.execute("SELECT session FROM push_subscriptions").fetchone()[0],server.digest(ta))
+        self.assertEqual(self.call("/v1/logout",{},ta)[0],200)
+        with server.db() as c: self.assertEqual(c.execute("SELECT COUNT(*) FROM push_subscriptions").fetchone()[0],0)
+
     def test_idempotent_retry_after_recipient_block_and_conflicting_payload(self):
         a,ta=self.account("a@example.com","A")
         b,tb=self.account("b@example.com","B")
@@ -155,6 +230,36 @@ class FamilyChatTest(unittest.TestCase):
         self.assertEqual(self.call("/v1/search",{"target":a,"query":""},tb)[0],400)
         self.assertEqual(self.call("/v1/search",{"target":a,"query":"%' OR 1=1 --"},tb)[1]["messages"],[])
         self.assertEqual(self.call("/v1/search",{"target":b,"query":"atenção"})[0],401)
+
+    def test_search_result_history_anchor_includes_old_message_and_context(self):
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        c,tc=self.account("c@example.com","C")
+        with server.db() as db:
+            ids=[]
+            for i in range(180):
+                mid=db.execute("INSERT INTO messages(sender,target,body,important,created,client_id) VALUES(?,?,?,?,?,?)",
+                    (a,b,"termo antigo" if i==60 else str(i),0,server.now(),f"anchor-{i}")).lastrowid
+                db.execute("INSERT INTO receipts(mid,uid) VALUES(?,?)",(mid,b))
+                ids.append(mid)
+            private=db.execute("INSERT INTO messages(sender,target,body,important,created,client_id) VALUES(?,?,?,?,?,?)",
+                (a,c,"private",0,server.now(),"other-chat")).lastrowid
+        anchor=ids[60]
+        self.assertNotIn(anchor,[m["id"] for m in self.call("/v1/history",{"target":a},tb)[1]["messages"]])
+        self.assertEqual(self.call("/v1/search",{"target":a,"query":"termo antigo"},tb)[1]["messages"][0]["id"],anchor)
+        for token,target in ((ta,b),(tb,a)):
+            status,data=self.call("/v1/history",{"target":target,"anchor":anchor},token)
+            self.assertEqual(status,200)
+            self.assertEqual([m["id"] for m in data["messages"]],ids[11:111])
+        self.assertEqual(self.call("/v1/history",{"target":a,"anchor":anchor},tc)[0],404)
+        self.assertEqual(self.call("/v1/history",{"target":b,"anchor":private},ta)[0],404)
+        self.assertEqual(self.call("/v1/history",{"target":a,"anchor":0},tb)[0],400)
+        self.assertEqual([m["id"] for m in self.call("/v1/history",{"target":a,"anchor":ids[-1]},tb)[1]["messages"]],ids[-50:])
+        self.assertEqual([m["id"] for m in self.call("/v1/history",{"target":a,"anchor":ids[0]},tb)[1]["messages"]],ids[:51])
+        group=self.call("/v1/send",{"target":0,"body":"grupo antigo","client_id":"group-anchor"},ta)[1]["id"]
+        d,td=self.account("d@example.com","D")
+        self.assertEqual(self.call("/v1/history",{"target":0,"anchor":group},td)[0],404)
+        self.assertEqual(self.call("/v1/history",{"target":0,"anchor":group},tb)[1]["messages"][0]["id"],group)
 
     def test_recovery_and_session_revocation(self):
         a,ta=self.account("a@example.com","Admin")
