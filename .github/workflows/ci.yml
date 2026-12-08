@@ -22,10 +22,11 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.4.1'
-      - run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0'
       - run: |
           mkdir -p /tmp/familychat-tests
           javac -d /tmp/familychat-tests app/src/main/java/br/com/dataevo/familychat/{ReminderPolicy,SyncPolicy,ChatPresentation}.java tests/*.java
