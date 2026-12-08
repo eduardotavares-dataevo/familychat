@@ -8,7 +8,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8 ou superior">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-0.12.0-087b66" alt="Versão 0.12.0">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-0.13.0-087b66" alt="Versão 0.13.0">
   <img src="https://img.shields.io/badge/tema-dark-17272d" alt="Tema escuro">
   <img src="https://img.shields.io/badge/acesso-por%20convite-7626c9" alt="Acesso por convite">
 </p>
@@ -51,6 +51,8 @@ O acesso é restrito a contas cadastradas por convite. O aplicativo é nativo pa
 | Solicitar resposta | Destacar mensagens que precisam de retorno. |
 | Respostas rápidas | Responder a um pedido diretamente pelo alerta ou pela notificação. |
 | Central de solicitações | Acompanhar pedidos recebidos e enviados, com status individual por destinatário. |
+| Envio offline | Guardar texto, imagens e áudio na fila criptografada e tentar enviar ao recuperar a conexão. |
+| Histórico offline | Consultar listas e conversas sincronizadas recentemente, mesmo sem internet. |
 | Alertas centrais | Exibir um cartão de solicitação de resposta fora do app, quando autorizado pelo Android. |
 | Lembretes | Reexibir pedidos pendentes dentro dos limites definidos pelo aplicativo. |
 | Gerenciar família | O administrador pode gerar convites e gerenciar o acesso dos membros. |
@@ -100,6 +102,10 @@ Na tela **Conversas**, toque em **Família** para falar no grupo ou no nome de u
 
 As imagens são comprimidas; cada mídia tem limite de 1 MiB, e a gravação de voz tem duração máxima de dois minutos.
 
+## Uso sem internet
+
+As mensagens de texto, fotos e áudios passam pela fila local criptografada. Quando não há conexão, aparecem como **Aguardando envio**; o aplicativo tenta novamente quando está aberto ou com o serviço de mensagens ativo. O identificador de envio permanece o mesmo para evitar duplicações. A fila aceita até 30 registros, com limite de armazenamento local; mensagens recusadas pelo servidor ficam disponíveis para descarte. O histórico sincronizado recentemente pode ser consultado offline (até 12 snapshots, por até sete dias; não inclui cópias permanentes das mídias). Ao sair da conta, o histórico local é limpo; a fila permanece isolada por conta e volta a enviar quando o mesmo usuário entra novamente.
+
 ## Solicitação de resposta
 
 Marque **Solicitar resposta**, acima do campo de mensagem, antes de enviar um texto, imagem ou áudio. O pedido ficará destacado na conversa.
@@ -133,6 +139,7 @@ As configurações ficam exclusivamente no menu de três pontinhos da lista de c
 | Solicitar resposta sempre | Marcar automaticamente novas mensagens como pedidos de resposta. |
 | Conexão em segundo plano | Manter a recepção de mensagens ativa por meio de um serviço visível do Android. |
 | Configurar alertas centrais | Abrir a configuração do Android para permitir a sobreposição do cartão de alerta. |
+| Diagnóstico das notificações | Conferir permissões e configuração do serviço no próprio aparelho. |
 | Relembrar pedidos de resposta | Disponível ao administrador para sua própria conta. Nos demais perfis, os lembretes são ativados por padrão. |
 | Sair da conta | Encerrar a sessão no aplicativo. |
 

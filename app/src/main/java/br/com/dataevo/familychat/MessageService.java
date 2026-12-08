@@ -110,7 +110,7 @@ public class MessageService extends Service {
     }
     void loop(){long cursor=Api.prefs(this).getLong("cursor",0);long delay=1000;
         while(running&&!Thread.currentThread().isInterrupted()){
-            try{JSONArray a=Api.call(this,"/v1/events?after="+cursor,null,true).getJSONArray("events");JSONArray ids=new JSONArray();
+            try{Outbox.kick(this);JSONArray a=Api.call(this,"/v1/events?after="+cursor,null,true).getJSONArray("events");JSONArray ids=new JSONArray();
                 for(int i=0;i<a.length();i++){JSONObject e=a.getJSONObject(i);long mid=e.getLong("id");ids.put(mid);if(!MainActivity.visible)main.post(()->notifyMessage(e));cursor=Math.max(cursor,mid);}
                 if(ids.length()>0){Api.call(this,"/v1/ack",Api.obj("ids",ids,"seen",false),true);Api.prefs(this).edit().putLong("cursor",cursor).apply();}
                 delay=1000;

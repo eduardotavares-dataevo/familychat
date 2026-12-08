@@ -44,11 +44,12 @@ public class MainActivity extends Activity {
     long mediaTarget,mediaReply;
     boolean mediaImportant;
     final ExecutorService mediaIo=Executors.newSingleThreadExecutor();
+    final ExecutorService queueIo=Executors.newSingleThreadExecutor();
     final android.util.LruCache<String,Bitmap> imageCache=new android.util.LruCache<String,Bitmap>(8*1024*1024){
         @Override protected int sizeOf(String key,Bitmap value){return value.getAllocationByteCount();}
     };
     final java.util.HashSet<String> loadingImages=new java.util.HashSet<>();
-    final Runnable refresh=new Runnable(){public void run(){if(logged&&visible)refreshScreen();main.postDelayed(this,4000);}};
+    final Runnable refresh=new Runnable(){public void run(){if(logged&&visible){Outbox.kick(MainActivity.this);refreshScreen();}main.postDelayed(this,4000);}};
     int dp(float n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
     TextView text(String s,int size){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(INK);return t;}
     Button button(String s){Button b=new Button(this);b.setText(s);b.setAllCaps(false);return b;}
@@ -78,10 +79,10 @@ public class MainActivity extends Activity {
     View contactAvatar(long id,String name,int size){if(id==0)return brandLogo();TextView a=text(name.isEmpty()?"?":name.substring(0,1).toUpperCase(Locale.getDefault()),size);a.setGravity(Gravity.CENTER);a.setTextColor(ACCENT);a.setBackground(rounded(0xff25433f,28));return a;}
     void error(Exception e){Toast.makeText(this,e.getMessage()==null?"Falha de conexão":e.getMessage(),Toast.LENGTH_LONG).show();}
     @Override public void onCreate(Bundle b){super.onCreate(b);if(Api.token(this).isEmpty())auth(false);else{people();applyIntent();if(Api.prefs(this).getBoolean("background",false))startConnection();}main.post(refresh);}
-    @Override protected void onResume(){super.onResume();visible=true;MessageService.foreground();if(logged){applyIntent();refreshScreen();}}
+    @Override protected void onResume(){super.onResume();visible=true;MessageService.foreground();if(logged){Outbox.kick(this);applyIntent();refreshScreen();}}
     @Override protected void onPause(){visible=false;if(recorder!=null)finishRecording(false);stopAudio();super.onPause();}
     @Override protected void onStop(){super.onStop();if(logged&&!isChangingConfigurations()&&!choosingImage)MessageService.background();}
-    @Override protected void onDestroy(){main.removeCallbacks(refresh);if(recorder!=null)finishRecording(false);stopAudio();io.shutdownNow();mediaIo.shutdownNow();imageCache.evictAll();super.onDestroy();}
+    @Override protected void onDestroy(){main.removeCallbacks(refresh);if(recorder!=null)finishRecording(false);stopAudio();io.shutdownNow();mediaIo.shutdownNow();queueIo.shutdown();imageCache.evictAll();super.onDestroy();}
     @Override protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);if(logged){applyIntent();refreshScreen();}}
     @Override public void onBackPressed(){if(logged&&!listing&&!busy){people();}else if(!busy)super.onBackPressed();}
     void refreshScreen(){if(listing)loadConversations();else load();}
@@ -126,13 +127,23 @@ public class MainActivity extends Activity {
         }
         panel.addView(text("Se você sair sem enviar mensagem, o alerta poderá voltar. Fechar adia por um minuto. Até dois lembretes por pedido.",13));
         Button overlays=button("Configurar alertas centrais");panel.addView(overlays);overlays.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Alertas centrais").setMessage("Permissão opcional. Os alertas são dispensáveis e não bloqueiam o tablet.").setPositiveButton("Configurar",(a,b)->startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName())))).setNegativeButton("Cancelar",null).show());
+        Button diagnostic=button("Diagnóstico das notificações");panel.addView(diagnostic);diagnostic.setOnClickListener(v->{
+            NotificationManager nm=getSystemService(NotificationManager.class);
+            NotificationChannel channel=nm.getNotificationChannel(MessageService.IMPORTANT);
+            String details="Notificações: "+(nm.areNotificationsEnabled()?"permitidas":"desativadas")
+                +"\nAlertas importantes: "+(channel==null?"canal ainda não criado":channel.getImportance()==NotificationManager.IMPORTANCE_NONE?"desativados":"permitidos")
+                +"\nSobreposição: "+(Settings.canDrawOverlays(this)?"permitida":"não permitida")
+                +"\nConexão em segundo plano: "+(Api.prefs(this).getBoolean("background",false)?"habilitada":"desabilitada")
+                +"\n\nTransporte: HTTPS (long polling). As permissões não garantem entrega quando o sistema interrompe o serviço.";
+            new AlertDialog.Builder(this).setTitle("Diagnóstico neste aparelho").setMessage(details).setPositiveButton("Fechar",null).show();
+        });
         Button logout=button("Sair da conta");panel.addView(logout);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Configurações").setView(panel).setPositiveButton("Fechar",null).create();
-        logout.setOnClickListener(v->{if(busy)return;dialog.dismiss();stopService(new Intent(this,MessageService.class));io.execute(()->{try{Api.call(this,"/v1/logout",Api.obj(),true);}catch(Exception ignored){}Api.clear(this);runOnUiThread(()->auth(false));});});
+        logout.setOnClickListener(v->{if(busy)return;new AlertDialog.Builder(this).setTitle("Sair da conta?").setMessage("O histórico local será limpo. Mensagens na fila ficam protegidas neste aparelho e poderão ser enviadas quando você entrar novamente na mesma conta.").setNegativeButton("Cancelar",null).setPositiveButton("Sair",(a,w)->{dialog.dismiss();stopService(new Intent(this,MessageService.class));io.execute(()->{try{Api.call(this,"/v1/logout",Api.obj(),true);}catch(Exception ignored){}Api.clear(this);runOnUiThread(()->auth(false));});}).show();});
         dialog.show();
     }
     void chat(){
-        logged=true;listing=false;lastJson="";loadedTarget=-1;page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));top.setBackgroundColor(GREEN);
+        logged=true;listing=false;lastJson="";loadedTarget=-1;historySnapshot=new JSONArray();page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));top.setBackgroundColor(GREEN);
         Button people=iconButton("‹","Conversas",GREEN);top.addView(people,new LinearLayout.LayoutParams(dp(40),dp(48)));
         View avatar=contactAvatar(target,targetName,20);top.addView(avatar,new LinearLayout.LayoutParams(dp(42),dp(42)));
         LinearLayout names=vertical();names.setPadding(dp(12),0,0,0);status=text("Família",19);status.setTextColor(Color.WHITE);status.setTypeface(null,Typeface.BOLD);names.addView(status);
@@ -277,9 +288,12 @@ public class MainActivity extends Activity {
         loadConversations();
     }
     void loadConversations(){
-        if(!logged||!listing||listFetching)return;listFetching=true;String token=Api.token(this);LinearLayout current=conversationRows;
+        if(!logged||!listing||listFetching)return;listFetching=true;String token=Api.token(this);long uid=Api.prefs(this).getLong("uid",0);LinearLayout current=conversationRows;
         io.execute(()->{try{
-            JSONArray list=Api.call(this,"/v1/conversations",null,true).getJSONArray("conversations");
+            JSONArray cached=LocalHistory.get(this,token,uid,-1);
+            if(cached!=null)runOnUiThread(()->{if(logged&&listing&&current==conversationRows&&token.equals(Api.token(this))&&listJson.isEmpty())renderConversations(cached);});
+            JSONArray list=Api.callSession(this,"/v1/conversations",null,token).getJSONArray("conversations");
+            LocalHistory.put(this,token,uid,-1,list);
             runOnUiThread(()->{listFetching=false;if(logged&&listing&&current==conversationRows&&token.equals(Api.token(this)))renderConversations(list);});
         }catch(Exception e){runOnUiThread(()->{listFetching=false;if(!logged||!listing||current!=conversationRows||!token.equals(Api.token(this)))return;if(e instanceof Api.Failure&&((Api.Failure)e).status==401){stopService(new Intent(this,MessageService.class));Api.clear(this);auth(false);}else if(listJson.isEmpty()){current.removeAllViews();TextView retry=text("Sem conexão • toque para tentar novamente",15);retry.setPadding(dp(16),dp(16),dp(16),dp(16));current.addView(retry);retry.setOnClickListener(v->loadConversations());}});}});
     }
@@ -364,10 +378,11 @@ public class MainActivity extends Activity {
     }
     void sendMedia(String kind,byte[] bytes,long dest,long parent,boolean flag,String id,String token){
         if(busy||!logged||!token.equals(Api.token(this)))return;busy=true;attachButton.setEnabled(false);micButton.setEnabled(false);sendButton.setEnabled(false);
-        mediaIo.execute(()->{try{
+        long uid=Api.prefs(this).getLong("uid",0);
+        queueIo.execute(()->{try{
             if(!token.equals(Api.token(this)))throw new IOException("Sessão alterada");
-            Api.call(this,"/v1/send",Api.obj("target",dest,"body","mídia","important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent,"media_kind",kind,"media",Base64.encodeToString(bytes,Base64.NO_WRAP)),true);
-            runOnUiThread(()->{MessageService.sent(dest);enableComposer();if(logged&&!listing&&target==dest){important.setChecked(alwaysReply());reply=0;updateTitle();load();}});
+            Outbox.enqueue(this,uid,Api.obj("target",dest,"body","mídia","important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent,"media_kind",kind,"media",Base64.encodeToString(bytes,Base64.NO_WRAP)));
+            runOnUiThread(()->{enableComposer();if(!token.equals(Api.token(this)))return;Outbox.kick(this);if(logged&&!listing&&target==dest){important.setChecked(alwaysReply());reply=0;updateTitle();load();}Toast.makeText(this,"Mídia na fila de envio",Toast.LENGTH_SHORT).show();});
         }catch(Exception e){runOnUiThread(()->{enableComposer();if(logged&&token.equals(Api.token(this)))new AlertDialog.Builder(this).setTitle("Não foi possível enviar").setMessage(e.getMessage()).setNegativeButton("Descartar",null).setPositiveButton("Tentar novamente",(d,w)->sendMedia(kind,bytes,dest,parent,flag,id,token)).show();});}});
     }
     void enableComposer(){busy=false;if(attachButton!=null){attachButton.setEnabled(true);micButton.setEnabled(true);sendButton.setEnabled(true);}}
@@ -395,16 +410,23 @@ public class MainActivity extends Activity {
         }catch(Exception e){if(file!=null)file.delete();runOnUiThread(()->{b.setEnabled(true);error(e);});}});
     }
     void stopAudio(){if(player!=null){player.release();player=null;}if(playing!=null){playing.delete();playing=null;}}
-    void send(Button b){if(busy)return;String body=input.getText().toString().trim();if(body.isEmpty())return;boolean flag=important.isChecked();long dest=target,parent=reply;String id=UUID.randomUUID().toString();busy=true;b.setEnabled(false);
-        io.execute(()->{try{Api.call(this,"/v1/send",Api.obj("target",dest,"body",body,"important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent),true);runOnUiThread(()->{MessageService.sent(dest);busy=false;b.setEnabled(true);if(logged&&!listing&&target==dest){input.setText("");important.setChecked(alwaysReply());reply=0;updateTitle();load();}});}
+    void send(Button b){if(busy)return;String body=input.getText().toString().trim();if(body.isEmpty())return;if(body.length()>4000){Toast.makeText(this,"Limite de 4000 caracteres",Toast.LENGTH_SHORT).show();return;}boolean flag=important.isChecked();long dest=target,parent=reply,uid=Api.prefs(this).getLong("uid",0);String id=UUID.randomUUID().toString(),session=Api.token(this);busy=true;b.setEnabled(false);
+        queueIo.execute(()->{try{if(!session.equals(Api.token(this)))throw new IOException("Sessão alterada");Outbox.enqueue(this,uid,Api.obj("target",dest,"body",body,"important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent));runOnUiThread(()->{busy=false;b.setEnabled(true);if(!session.equals(Api.token(this)))return;Outbox.kick(this);if(logged&&!listing&&target==dest){if(input.getText().toString().trim().equals(body))input.setText("");important.setChecked(alwaysReply());reply=0;updateTitle();load();}Toast.makeText(this,"Mensagem na fila de envio",Toast.LENGTH_SHORT).show();});}
         catch(Exception e){runOnUiThread(()->{busy=false;b.setEnabled(true);error(e);});}});}
-    void load(){if(!logged||listing||fetching||messages==null)return;fetching=true;long dest=target;
-        io.execute(()->{try{JSONArray a=Api.call(this,"/v1/history",Api.obj("target",dest),true).getJSONArray("messages");
-            runOnUiThread(()->{fetching=false;if(!logged||listing||target!=dest)return;render(a,dest);});}
-            catch(Exception e){runOnUiThread(()->{fetching=false;if(!logged||listing)return;if(e instanceof Api.Failure&&((Api.Failure)e).status==401){stopService(new Intent(this,MessageService.class));Api.clear(this);auth(false);}else if(messages!=null&&messages.getChildCount()==0)status.setText(targetName+" • sem conexão");});}});
+    JSONArray historySnapshot=new JSONArray();
+    void load(){if(!logged||listing||fetching||messages==null)return;fetching=true;long dest=target,uid=Api.prefs(this).getLong("uid",0);String session=Api.token(this);
+        io.execute(()->{JSONArray queued;
+            try{queued=Outbox.list(this,uid,dest);}catch(Exception ex){queued=new JSONArray();}
+            final JSONArray pending=queued;
+            JSONArray cached=LocalHistory.get(this,session,uid,dest);
+            runOnUiThread(()->{if(logged&&!listing&&target==dest&&session.equals(Api.token(this))&&loadedTarget!=dest){historySnapshot=cached==null?new JSONArray():cached;render(historySnapshot,dest,pending,false);}});
+            try{JSONArray a=Api.callSession(this,"/v1/history",Api.obj("target",dest),session).getJSONArray("messages");
+                LocalHistory.put(this,session,uid,dest,a);
+                runOnUiThread(()->{fetching=false;if(!logged||listing||target!=dest||!session.equals(Api.token(this)))return;historySnapshot=a;render(a,dest,pending,true);});}
+            catch(Exception e){runOnUiThread(()->{fetching=false;if(!logged||listing||target!=dest||!session.equals(Api.token(this)))return;if(e instanceof Api.Failure&&((Api.Failure)e).status==401){stopService(new Intent(this,MessageService.class));Api.clear(this);auth(false);}else render(loadedTarget==dest?historySnapshot:new JSONArray(),dest,pending,false);});}});
     }
-    void render(JSONArray a,long dest){String raw=a.toString();status.setText(targetName);if(raw.equals(lastJson)&&loadedTarget==dest)return;boolean atBottom=loadedTarget!=dest||messages.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80);int oldY=scroll.getScrollY();lastJson=raw;loadedTarget=dest;messages.removeAllViews();JSONArray read=new JSONArray();long uid=Api.prefs(this).getLong("uid",0);
-        for(int i=0;i<a.length();i++){JSONObject m=a.optJSONObject(i);if(m==null)continue;boolean own=m.optLong("sender")==uid;long mid=m.optLong("id");
+    void render(JSONArray a,long dest,JSONArray pending,boolean connected){String raw=a.toString()+pending.toString()+connected;status.setText(targetName+(connected?"":" • sem conexão"));if(raw.equals(lastJson)&&loadedTarget==dest)return;boolean atBottom=loadedTarget!=dest||messages.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80);int oldY=scroll.getScrollY();lastJson=raw;loadedTarget=dest;messages.removeAllViews();JSONArray read=new JSONArray();long uid=Api.prefs(this).getLong("uid",0);java.util.Set<String> confirmed=new java.util.HashSet<>();
+        for(int i=0;i<a.length();i++){JSONObject m=a.optJSONObject(i);if(m==null)continue;boolean own=m.optLong("sender")==uid;long mid=m.optLong("id");if(own)confirmed.add(m.optString("client_id"));
             LinearLayout bubble=vertical();bubble.setPadding(dp(12),dp(8),dp(12),dp(8));android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();bg.setColor(own?0xff16483e:SURFACE);bg.setCornerRadius(dp(12));bubble.setBackground(bg);
             LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.gravity=own?Gravity.END:Gravity.START;p.setMargins(dp(4),dp(4),dp(4),dp(4));messages.addView(bubble,p);
             TextView label=text((own?"Você":m.optString("sender_name"))+(m.optInt("important")!=0?" • Importante":""),12);label.setTypeface(null,Typeface.BOLD);bubble.addView(label);
@@ -418,12 +440,18 @@ public class MainActivity extends Activity {
             int recipients=m.optInt("recipients"),answered=m.optInt("replied");
             String receipt=own?(m.optInt("important")!=0&&recipients>0?" · "+answered+"/"+recipients+" respostas":answered>0?" · Respondida":m.optInt("seen")>=recipients&&m.optInt("seen")>0?" ✓✓":m.optInt("delivered")>=recipients&&m.optInt("delivered")>0?" ✓✓":" ✓"):"";
             TextView stamp=text(time+receipt,11);stamp.setGravity(Gravity.END);stamp.setTextColor(own&&m.optInt("seen")>0?0xff74c9ff:MUTED);bubble.addView(stamp);
-            if(!own){if(visible)read.put(mid);bubble.setOnLongClickListener(v->{reply=mid;updateTitle();input.requestFocus();return true;});
+            if(!own){if(visible&&connected)read.put(mid);bubble.setOnLongClickListener(v->{reply=mid;updateTitle();input.requestFocus();return true;});
                 if(m.optInt("important")!=0&&m.has("my_replied")&&m.optLong("my_replied")==0){Button answer=button("Responder");bubble.addView(answer);answer.setOnClickListener(v->{reply=mid;updateTitle();input.requestFocus();});}
                 else if(m.optInt("important")!=0&&m.optLong("my_replied")>0){TextView resolved=text("✓ Respondida",11);resolved.setTextColor(ACCENT);bubble.addView(resolved);}
             }
         }
-        if(a.length()==0)messages.addView(text("Nenhuma mensagem ainda.",15));scroll.post(()->scroll.scrollTo(0,atBottom?Math.max(0,messages.getHeight()-scroll.getHeight()):oldY));
-        if(read.length()>0)io.execute(()->{try{Api.call(this,"/v1/ack",Api.obj("ids",read,"seen",true),true);}catch(Exception ignored){}});
+        for(int i=0;i<pending.length();i++){JSONObject item=pending.optJSONObject(i);if(item==null||confirmed.contains(item.optString("client_id")))continue;
+            LinearLayout bubble=vertical();bubble.setPadding(dp(12),dp(8),dp(12),dp(8));bubble.setBackground(rounded(0xff16483e,12));LinearLayout.LayoutParams qp=new LinearLayout.LayoutParams(-2,-2);qp.gravity=Gravity.END;qp.setMargins(dp(4),dp(4),dp(4),dp(4));messages.addView(bubble,qp);
+            TextView body=text(item.optString("body"),16);body.setMaxWidth(dp(280));bubble.addView(body);
+            TextView state=text(item.optBoolean("failed")?item.optString("error"):"◷ Aguardando envio",12);state.setTextColor(0xffffcc80);bubble.addView(state);
+            Button discard=button("Descartar");bubble.addView(discard);discard.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Descartar mensagem pendente?").setMessage("Se o servidor já recebeu a mensagem, descartá-la da fila não apaga a mensagem enviada.").setNegativeButton("Cancelar",null).setPositiveButton("Descartar",(d,w)->{try{Outbox.discard(this,uid,item.optString("client_id"));load();}catch(Exception e){error(e);}}).show());
+        }
+        if(a.length()==0&&pending.length()==0)messages.addView(text(connected?"Nenhuma mensagem ainda.":"Sem conexão. As mensagens enviadas ficarão na fila.",15));scroll.post(()->scroll.scrollTo(0,atBottom?Math.max(0,messages.getHeight()-scroll.getHeight()):oldY));
+        if(read.length()>0){String session=Api.token(this);io.execute(()->{try{if(session.equals(Api.token(this)))Api.callSession(this,"/v1/ack",Api.obj("ids",read,"seen",true),session);}catch(Exception ignored){}});}
     }
 }

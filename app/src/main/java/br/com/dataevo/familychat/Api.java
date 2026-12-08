@@ -15,7 +15,7 @@ final class Api {
     static SharedPreferences prefs(Context c){return c.getSharedPreferences("family",0);}
     static String endpoint(Context c){return prefs(c).getString("endpoint","https://familychat.dataevo.com.br");}
     static JSONObject obj(Object... p) throws Exception {JSONObject j=new JSONObject();for(int i=0;i<p.length;i+=2)j.put((String)p[i],p[i+1]);return j;}
-    static SecretKey key() throws Exception {
+    static synchronized SecretKey key() throws Exception {
         KeyStore ks=KeyStore.getInstance("AndroidKeyStore");ks.load(null);
         if(!ks.containsAlias("family_session")){
             KeyGenerator g=KeyGenerator.getInstance("AES","AndroidKeyStore");
@@ -34,7 +34,7 @@ final class Api {
             return new String(cp.doFinal(Base64.decode(a[1],Base64.NO_WRAP)),StandardCharsets.UTF_8);
         }catch(Exception e){return "";}
     }
-    static synchronized void clear(Context c){prefs(c).edit().remove("session").remove("uid").remove("session_admin").remove("cursor").apply();}
+    static synchronized void clear(Context c){LocalHistory.clear(c);prefs(c).edit().remove("session").remove("uid").remove("session_admin").remove("cursor").apply();}
     static synchronized void cacheRole(Context c,String session,boolean admin){if(!session.isEmpty()&&session.equals(token(c)))prefs(c).edit().putBoolean("session_admin",admin).apply();}
     static boolean isAdmin(Context c){return prefs(c).getBoolean("session_admin",false);}
     static String reminderKey(Context c){return "repeat_requests_"+prefs(c).getLong("uid",0);}
