@@ -1,50 +1,174 @@
-# FamilyChat 0.11.0
+<p align="center">
+  <img src="app/src/main/res/drawable-nodpi/familychat_brand.webp" width="150" alt="Logomarca FamilyChat">
+</p>
 
-Protótipo Android nativo (Java, sem dependências externas de interface) e API privada Python/SQLite. Android 8 ou superior. Cadastro por e-mail, senha e convite individual; conversas de texto privadas e grupo familiar; confirmação de entrega, leitura e resposta associada à mensagem.
+<h1 align="center">FamilyChat</h1>
 
-## Estado
-- APK de desenvolvimento: `app/build/outputs/apk/debug/app-debug.apk` (não distribuir como versão final).
-- A conexão em segundo plano é voluntária e mantém uma notificação de serviço visível. Usa long polling HTTPS, não FCM. O sistema pode interromper o serviço; abrir o aplicativo restabelece a conexão se habilitada.
-- O alerta central é opcional, dispensável pelo X, aparece por até 60 segundos em aparelhos desbloqueados com tela ativa, depende da permissão de sobreposição e não bloqueia o tablet. Fechar ou atingir o tempo limite adia o lembrete por um minuto, em vez de descartar definitivamente. Quando o usuário sai do aplicativo sem responder, uma solicitação pendente das últimas 24 horas pode reaparecer, se a conexão e os lembretes estiverem ativos. Há até duas reexibições por solicitação, e os descartes definitivos registrados nas versões anteriores são respeitados. O envio confirmado pelo servidor na conversa correta resolve os pedidos anteriores dessa conversa; ler ou abrir não resolve. A opção de desligar lembretes continua disponível no dispositivo. As notificações comuns seguem as regras do Android. Não há garantia de entrega em tempo real durante Doze, falta de rede ou encerramento pelo sistema.
-- A versão 0.3.0 adiciona compositor ajustado aos insets do teclado, interface de conversa, imagens JPEG comprimidas e gravação AAC/M4A (até 2 minutos). Limite de 1 MiB por arquivo e 128 MiB de mídia por instância. Download exige sessão e participação na conversa. Mídia é armazenada no SQLite, arquivos temporários de áudio são privados. Não inclui chamadas, lembretes periódicos, verificação automática de e-mail, criptografia ponta a ponta nem testes em tablet físico. O operador do servidor pode ler mensagens e mídias. Acesso limitado por convite e HTTPS obrigatório no cliente.
-- Nenhuma conta é criada automaticamente; o responsável distribui códigos de convite por um canal privado. O código é associado ao e-mail e expira em 72h.
-- O painel **Gerenciar família** é exclusivo do administrador. Permite gerar, renovar, cancelar e compartilhar convites pelo seletor Android (inclusive WhatsApp) ou aplicativo de e-mail, copiar o convite e bloquear/reativar membros. O envio é confirmado pelo usuário no aplicativo escolhido; não há envio SMTP automático. Convites renovados invalidam o código anterior.
+<p align="center"><strong>Um espaço para conversar com quem mais importa: sua família.</strong></p>
 
-## Compilação local
-JDK 21, Gradle 9.4.1, Android SDK 36 e Python 3.10+ com OpenSSL e hashlib.scrypt.
-`gradle :app:assembleDebug`
-`cd server && python3 -m unittest -v test_server.py`
+<p align="center">
+  <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8 ou superior">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-0.11.0-087b66" alt="Versão 0.11.0">
+  <img src="https://img.shields.io/badge/tema-dark-17272d" alt="Tema escuro">
+  <img src="https://img.shields.io/badge/acesso-por%20convite-7626c9" alt="Acesso por convite">
+</p>
 
-## Publicação
-Versão 0.11.0: publicada e validada na VPS em 07/12/2026. Opção de ativar/desativar lembretes exibida somente para o administrador, com preferência por conta; demais membros recebem lembretes conforme as permissões do Android, com intervalo de um minuto, até duas repetições e possibilidade de dispensar o cartão. Seis testes de integração e 14 verificações Java aprovados. APK assinado de 714 KB, instalado no emulador. HTTPS, saúde do contêiner e SHA-256 conferidos; backup íntegro e contêiner anterior familychat-rollback-0100 preservados. Validação visual do menu em ambas as contas e teste ponta a ponta em aparelho físico pendentes.
-Versão 0.10.0: publicada na VPS em 07/12/2026. Intervalo de adiamento reduzido de cinco minutos para um minuto; limite de duas reexibições e controles locais mantidos. Seis testes de integração e dez verificações Java aprovados. APK assinado de 714 KB instalado no emulador. HTTPS, saúde e SHA-256 conferidos; backup íntegro e contêiner familychat-rollback-090 preservados. Teste ponta a ponta do intervalo real em dispositivo físico pendente.
-Versão 0.9.0: publicada na VPS em 07/12/2026. Corrigido o descarte definitivo pelo X para adiar novas solicitações por cinco minutos, com até dois lembretes adicionais, controle de opt-out local e verificação de pendência no servidor. Seis testes de integração e dez verificações da política Java aprovados. APK assinado de 714 KB, instalado no emulador. HTTPS, saúde e SHA-256 conferidos; backup íntegro e contêiner familychat-rollback-080 preservados. Teste ponta a ponta do intervalo de cinco minutos em aparelho real pendente.
-Versão 0.8.0: publicada na VPS em 07/12/2026. Tema escuro nativo, cartão central escuro com ação Responder e X para dispensar; consulta autenticada de solicitações pendentes e lembrete ao sair sem enviar mensagem, com controle local em Configurações. Seis testes aprovados, incluindo resolução de pendências e isolamento de conversas. APK assinado de 714 KB, instalado no emulador; saúde, HTTPS e SHA-256 do download conferidos. Backup íntegro e contêiner anterior familychat-rollback-070 preservados. Falta validar a sequência completa de alerta, saída e resposta em dispositivos reais.
-Versão 0.7.0: publicada e validada em 07/12/2026. Removida a navegação inferior e as configurações dentro do chat. Menu de três pontos na lista concentra Configurações e Gerenciar família (somente administrador). Notificações usam símbolo monocromático da família na barra de status e logomarca colorida no cartão. Cinco testes de integração aprovados, APK assinado de 710 KB, contêiner saudável, HTTPS e SHA-256 verificados. Backup íntegro, volume original e contêiner familychat-rollback-060 preservados. Emulador atualizado; lista sem botões inferiores e abertura do menu verificadas. Conferência visual de nova notificação recebida ainda pendente.
-Versão 0.6.0: publicada na VPS em 07/12/2026. Notificação central redesenhada com logomarca, mensagem destacada, ações verde e verde-claro, layout responsivo. Cinco testes de integração aprovados, APK release assinado (710 KB), instalado no emulador. HTTPS, saúde do contêiner e SHA-256 do APK público validados. Backup íntegro antes da atualização e volume original preservado; contêiner anterior mantido como familychat-rollback-050. Teste visual da notificação recebida em tempo real ainda pendente.
-Regra permanente: publicar e validar na VPS cada atualização, sem depender de novo pedido do responsável. Ver AGENTS.md.
-Versão 0.5.0: publicada em 07/12/2026, incluindo lista de conversas, solicitação automática de resposta e logomarca fornecida pelo responsável, com ícone adaptativo Android. Cinco testes aprovados; APK assinado de 710 KB instalado no emulador. Contêiner saudável e SHA-256 do APK servido conferido via HTTPS. Volume original preservado, backup SQLite íntegro e contêiner anterior `familychat-rollback-030` mantido para reversão. A versão 0.4.0 foi incorporada à 0.5.0.
-Versão 0.3.0: publicada em 07/12/2026. Contêiner `familychat` atualizado para `familychat:0.3.0`, mantendo o volume existente. Saúde, página HTTPS e SHA-256 do APK publicado foram verificados. Backup SQLite íntegro criado antes da atualização; contêiner anterior preservado, parado, como `familychat-rollback-020`. Teste ponta a ponta de mídia e teclado em dispositivo físico ainda pendente.
-Em 07/12/2026, a versão 0.2.0 foi publicada na VPS em `https://familychat.dataevo.com.br/`. O APK de distribuição está disponível em `https://familychat.dataevo.com.br/download/familychat.apk`. A API roda no contêiner `familychat`, imagem `familychat:0.2.0`, rede `omni_internal` e volume persistente `familychat_data`, como UID 10001, sem portas publicadas diretamente. O proxy Caddy compartilhado oferece HTTPS e encaminha para `familychat:7861`. A saúde e o SHA-256 do APK publicado foram verificados. Configurar uma rotina de backup protegido do volume antes de utilizar dados reais. A chave de assinatura local deve ser preservada para as próximas versões.
-O servidor escuta em 127.0.0.1:7861 por padrão; no contêiner escuta na interface interna.
-Não usar HTTP público nem executar com privilégios de root. Exemplo Caddy:
+<p align="center"><a href="https://familychat.dataevo.com.br/download/familychat.apk"><strong>Baixar aplicativo Android (APK)</strong></a> · <a href="https://familychat.dataevo.com.br/">Site do FamilyChat</a></p>
 
+## Sobre o aplicativo
+
+O **FamilyChat** é um mensageiro para uso familiar, inspirado na experiência de conversas do WhatsApp. Permite que pais e filhos conversem em grupo ou individualmente, troquem textos, imagens e mensagens de voz e solicitem uma resposta quando precisarem de atenção especial.
+
+O acesso é restrito a contas cadastradas por convite. O aplicativo é nativo para Android, tem interface escura e foi desenvolvido para ocupar pouco espaço no celular ou tablet.
+
+## Conheça as telas
+
+<table>
+  <tr>
+    <td align="center" width="50%"><strong>Lista de conversas</strong></td>
+    <td align="center" width="50%"><strong>Chat do grupo Família</strong></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="docs/images/conversas.png" width="320" alt="Lista de conversas do FamilyChat em modo escuro, com o grupo Família e um contato individual"></td>
+    <td align="center"><img src="docs/images/chat-familia.png" width="320" alt="Conversa familiar com balões de mensagens, solicitações de resposta, campo de texto, botão de anexar e microfone"></td>
+  </tr>
+  <tr>
+    <td>Grupo familiar, contatos individuais, prévia das mensagens e menu de três pontinhos.</td>
+    <td>Mensagens organizadas em balões, horários, status de resposta e opção de solicitar resposta.</td>
+  </tr>
+</table>
+
+*Capturas reais do aplicativo em modo escuro.*
+
+## Principais recursos
+
+| Recurso | O que permite |
+| --- | --- |
+| Grupo Família | Conversar com os integrantes da família em um único lugar. |
+| Conversas individuais | Enviar mensagens diretamente a outro integrante. |
+| Texto, imagens e áudio | Digitar, anexar fotos ou gravar mensagens de voz. |
+| Entrega e leitura | Acompanhar os indicadores de status das mensagens enviadas. |
+| Solicitar resposta | Destacar mensagens que precisam de retorno. |
+| Alertas centrais | Exibir um cartão de solicitação de resposta fora do app, quando autorizado pelo Android. |
+| Lembretes | Reexibir pedidos pendentes dentro dos limites definidos pelo aplicativo. |
+| Gerenciar família | O administrador pode gerar convites e gerenciar o acesso dos membros. |
+| Tema escuro | Interface escura em conversas, menus e configurações. |
+
+## Como instalar
+
+1. Abra o [link de download](https://familychat.dataevo.com.br/download/familychat.apk) no celular ou tablet Android (versão 8.0 ou superior).
+2. Baixe o APK e abra o arquivo.
+3. Se o Android solicitar, permita a instalação de aplicativos dessa fonte para instalar o FamilyChat. Você pode revogar essa permissão após a instalação.
+4. Abra o aplicativo.
+5. Entre com uma conta existente ou selecione **Tenho um convite** para criar uma conta.
+
+A distribuição é direta, fora da Google Play. Para atualizar, baixe o APK no mesmo endereço e instale sobre a versão anterior, sem desinstalar o aplicativo.
+
+## Como criar uma conta
+
+O cadastro depende de um convite individual, associado ao e-mail do destinatário e válido por 72 horas.
+
+### Para o administrador
+
+1. Entre com a conta de administrador já configurada.
+2. Na tela de conversas, toque nos três pontinhos e escolha **Gerenciar família**.
+3. Informe o nome e o e-mail da pessoa que deseja convidar.
+4. Toque em **Gerar convite**.
+5. Compartilhe o convite pelo WhatsApp, por e-mail ou copie-o e envie por um canal privado.
+
+O painel também permite acompanhar convites, renovar ou cancelar convites pendentes e bloquear ou reativar usuários. A renovação invalida o código anterior. O envio é feito pelo aplicativo de compartilhamento escolhido; não há disparo automático de e-mail pelo servidor.
+
+### Para quem recebeu o convite
+
+1. Instale e abra o FamilyChat.
+2. Toque em **Tenho um convite**.
+3. Preencha o e-mail convidado, seu nome, uma senha com pelo menos 10 caracteres e o código recebido.
+4. Toque em **Criar conta**.
+
+Mantenha o código e a senha em privado. O convite é de uso único.
+
+## Como conversar
+
+Na tela **Conversas**, toque em **Família** para falar no grupo ou no nome de um integrante para conversar individualmente. A seta de voltar retorna à lista.
+
+- **Texto:** digite no campo Mensagem e toque no botão de envio.
+- **Imagem:** toque no botão +, selecione uma foto e confirme o envio. Toque em Ver imagem para visualizar uma foto recebida.
+- **Áudio:** com o campo de texto vazio, toque no microfone, autorize o acesso ao microfone se solicitado, grave e escolha Enviar ou Cancelar. Na conversa, use o botão de reprodução para ouvir.
+- **Responder a uma mensagem:** mantenha pressionado um balão recebido e escreva sua resposta.
+
+As imagens são comprimidas; cada mídia tem limite de 1 MiB, e a gravação de voz tem duração máxima de dois minutos.
+
+## Solicitação de resposta
+
+Marque **Solicitar resposta**, acima do campo de mensagem, antes de enviar um texto, imagem ou áudio. O pedido ficará destacado na conversa.
+
+Para marcar essa opção automaticamente em novas mensagens, abra **⋮ → Configurações → Solicitar resposta sempre**. Ainda é possível desmarcá-la antes de cada envio.
+
+### Como funcionam os alertas
+
+1. O destinatário recebe uma notificação de solicitação de resposta.
+2. Se as permissões estiverem habilitadas e o dispositivo estiver desbloqueado, um alerta central poderá aparecer sobre outros aplicativos.
+3. Ao tocar em **Responder**, o FamilyChat abre a conversa correspondente.
+4. Abrir ou visualizar a mensagem não encerra o pedido. Enviar uma mensagem na conversa correta resolve a pendência.
+5. Fechar o alerta adia o lembrete por um minuto. Caso o pedido continue pendente, o cartão poderá reaparecer até duas vezes adicionais, conforme as condições do dispositivo.
+
+Os pedidos permanecem elegíveis por até 24 horas. O cartão pode ser fechado e não bloqueia o uso do aparelho.
+
+## Configurações e permissões
+
+As configurações ficam exclusivamente no menu de três pontinhos da lista de conversas.
+
+| Opção | Finalidade |
+| --- | --- |
+| Solicitar resposta sempre | Marcar automaticamente novas mensagens como pedidos de resposta. |
+| Conexão em segundo plano | Manter a recepção de mensagens ativa por meio de um serviço visível do Android. |
+| Configurar alertas centrais | Abrir a configuração do Android para permitir a sobreposição do cartão de alerta. |
+| Relembrar pedidos de resposta | Disponível ao administrador para sua própria conta. Nos demais perfis, os lembretes são ativados por padrão. |
+| Sair da conta | Encerrar a sessão no aplicativo. |
+
+Para receber os alertas centrais, habilite a conexão em segundo plano, permita notificações quando solicitado e autorize a sobreposição em **Configurar alertas centrais**. Essas permissões e os controles do Android continuam disponíveis no dispositivo.
+
+> A entrega em segundo plano depende da conexão com a internet, das permissões, do estado da tela e das restrições de bateria do Android. Não há garantia de entrega em tempo real quando o sistema encerra o serviço ou o aparelho está offline.
+
+## Segurança e privacidade
+
+- Acesso fechado por convite, autenticação por e-mail e senha.
+- Comunicação protegida em trânsito por HTTPS.
+- Controle de acesso às conversas e mídias por participação.
+- Banco de dados independente no servidor.
+
+**Limitação atual:** o aplicativo ainda não possui criptografia ponta a ponta. O operador do servidor pode acessar mensagens e mídias armazenadas. Não confunda a proteção HTTPS com criptografia ponta a ponta.
+
+## Tecnologia
+
+| Componente | Tecnologia |
+| --- | --- |
+| Aplicativo | Android nativo, Java |
+| Backend | Python |
+| Banco de dados | SQLite |
+| Comunicação | HTTPS e long polling |
+| Implantação | Docker e proxy HTTPS |
+| Testes | Python unittest e verificações Java |
+
+### Desenvolvimento
+
+Requisitos: JDK 21, Gradle 9.4.1, Android SDK 36 e Python 3.10+ com OpenSSL e suporte a `hashlib.scrypt`.
+
+```bash
+git clone https://github.com/eduardotavares-dataevo/familychat.git
+cd familychat
+gradle :app:assembleDebug
 ```
-familychat.dataevo.com.br {
-    reverse_proxy 127.0.0.1:7861
-}
+
+Testes da API:
+
+```bash
+cd server
+python3 -m unittest -v test_server.py
 ```
 
-Para inicializar e operar no diretório da API, como usuário do serviço:
+O APK de debug é destinado ao desenvolvimento. Para distribuição e implantação, consulte a [documentação técnica e o histórico de versões](docs/OPERACAO.md). As regras operacionais do projeto estão em [AGENTS.md](AGENTS.md).
 
-```sh
-python3 server.py init
-python3 server.py invite-admin responsavel@example.com
-python3 server.py serve
-```
+---
 
-Para invalidar sessões de uma conta: `python3 server.py revoke pessoa@example.com` (a conta ainda pode entrar com sua senha). O cadastro é fechado por padrão; não divulgar convites nem credenciais nos logs. Nunca colocar banco de dados ou chaves no repositório.
-
-Substitua o e-mail de exemplo pelo e-mail do responsável, usando o mesmo banco do serviço. O convite de administrador deve ser entregue privadamente ao responsável. Se a conta já existir, use `python3 server.py promote-admin responsavel@example.com` uma única vez. Depois de entrar no aplicativo, o responsável poderá convidar os demais membros sem acessar o terminal. Não promova usuários automaticamente.
-
-Na VPS, o convite inicial deve ser gerado com `docker exec familychat python /app/server.py invite-admin responsavel@example.com`. A conta administrativa ainda não foi criada.
+<p align="center"><strong>FamilyChat — comunicação para manter a família por perto.</strong></p>
