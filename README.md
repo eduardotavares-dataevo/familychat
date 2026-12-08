@@ -8,7 +8,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8 ou superior">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-0.11.0-087b66" alt="Versão 0.11.0">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-0.12.0-087b66" alt="Versão 0.12.0">
   <img src="https://img.shields.io/badge/tema-dark-17272d" alt="Tema escuro">
   <img src="https://img.shields.io/badge/acesso-por%20convite-7626c9" alt="Acesso por convite">
 </p>
@@ -49,6 +49,8 @@ O acesso é restrito a contas cadastradas por convite. O aplicativo é nativo pa
 | Texto, imagens e áudio | Digitar, anexar fotos ou gravar mensagens de voz. |
 | Entrega e leitura | Acompanhar os indicadores de status das mensagens enviadas. |
 | Solicitar resposta | Destacar mensagens que precisam de retorno. |
+| Respostas rápidas | Responder a um pedido diretamente pelo alerta ou pela notificação. |
+| Central de solicitações | Acompanhar pedidos recebidos e enviados, com status individual por destinatário. |
 | Alertas centrais | Exibir um cartão de solicitação de resposta fora do app, quando autorizado pelo Android. |
 | Lembretes | Reexibir pedidos pendentes dentro dos limites definidos pelo aplicativo. |
 | Gerenciar família | O administrador pode gerar convites e gerenciar o acesso dos membros. |
@@ -109,10 +111,18 @@ Para marcar essa opção automaticamente em novas mensagens, abra **⋮ → Conf
 1. O destinatário recebe uma notificação de solicitação de resposta.
 2. Se as permissões estiverem habilitadas e o dispositivo estiver desbloqueado, um alerta central poderá aparecer sobre outros aplicativos.
 3. Ao tocar em **Responder**, o FamilyChat abre a conversa correspondente.
-4. Abrir ou visualizar a mensagem não encerra o pedido. Enviar uma mensagem na conversa correta resolve a pendência.
+4. Abrir ou visualizar a mensagem não encerra o pedido. Use **Responder** no balão, mantenha pressionada a mensagem ou abra a solicitação pela central para vincular sua resposta ao pedido correto. Uma mensagem sem vínculo não encerra a solicitação.
 5. Fechar o alerta adia o lembrete por um minuto. Caso o pedido continue pendente, o cartão poderá reaparecer até duas vezes adicionais, conforme as condições do dispositivo.
 
 Os pedidos permanecem elegíveis por até 24 horas. O cartão pode ser fechado e não bloqueia o uso do aparelho.
+
+### Respostas rápidas e central de solicitações
+
+No alerta central, quando houver espaço na tela, escolha **Estou bem 👍**, **OK 👍**, **Já vou** ou **Estou ocupado**. Na notificação do Android há duas opções rápidas e a ação **Responder** para abrir o chat. O envio exige uma ação explícita do destinatário e confirmação do servidor; o aparelho deve estar desbloqueado.
+
+Na lista de conversas, acesse **⋮ → Solicitações de resposta**. A central mostra até 100 registros recebidos e 100 enviados, com pendências primeiro. Nos pedidos em grupo, o remetente vê o status de cada destinatário. Cada resposta resolve apenas a solicitação selecionada, sem alterar as demais. As respostas também exibem a mensagem citada quando disponível.
+
+Atualize todos os aparelhos para a versão 0.12.0. Nas versões anteriores, use o botão Responder da notificação ou mantenha pressionada a mensagem para vinculá-la ao pedido.
 
 ## Configurações e permissões
 

@@ -63,8 +63,8 @@ class FamilyChatTest(unittest.TestCase):
         a,ta=self.account("a@example.com","A")
         b,tb=self.account("b@example.com","B")
         c,tc=self.account("c@example.com","C")
-        def send(token,target,client,urgent=False):
-            status,data=self.call("/v1/send",{"target":target,"body":"Mensagem","client_id":client,"important":urgent},token)
+        def send(token,target,client,urgent=False,reply=None):
+            status,data=self.call("/v1/send",{"target":target,"body":"Mensagem","client_id":client,"important":urgent,"reply":reply},token)
             self.assertEqual(status,200)
             return data["id"]
         def pending(token):
@@ -80,14 +80,56 @@ class FamilyChatTest(unittest.TestCase):
         self.assertEqual(pending(tb),[group,direct])
         send(tb,c,"reply-other-chat")
         self.assertEqual(pending(tb),[group,direct])
-        send(tb,a,"reply-direct-01")
+        send(tb,a,"unrelated-direct")
+        self.assertEqual(pending(tb),[group,direct])
+        send(tb,a,"reply-direct-01",reply=direct)
         self.assertEqual(pending(tb),[group])
         self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["messages"][0]["replied"],1)
-        send(tb,0,"reply-group-01")
+        send(tb,0,"reply-group-01",reply=group)
         self.assertEqual(pending(tb),[])
         self.assertEqual(pending(tc),[group])
         with server.db() as db: db.execute("UPDATE messages SET created=? WHERE id=?",(server.now()-86401,group))
         self.assertEqual(pending(tc),[])
+
+    def test_request_center_and_quick_reply(self):
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        c,tc=self.account("c@example.com","C")
+        def request(target,client):
+            status,data=self.call("/v1/send",{"target":target,"body":"Pedido","client_id":client,"important":True},ta)
+            self.assertEqual(status,200)
+            return data["id"]
+        first=request(b,"request-one")
+        second=request(b,"request-two")
+        group=request(0,"request-group")
+        self.assertEqual(self.call("/v1/reply-requests")[0],401)
+        def center(token):
+            status,data=self.call("/v1/reply-requests",token=token)
+            self.assertEqual(status,200)
+            return data
+        self.assertEqual({r["id"] for r in center(tc)["received"]},{group})
+        self.assertEqual(center(tc)["sent"],[])
+        self.assertEqual(len(center(ta)["sent"]),4)
+        self.assertTrue(all(r["recipient_id"]==b for r in center(tb)["received"]))
+        quick={"target":a,"body":"Estou bem 👍","client_id":"quick-reply-test","reply":first,"quick_reply":True}
+        self.assertEqual(self.call("/v1/send",quick,tc)[0],403)
+        status,data=self.call("/v1/send",quick,tb)
+        self.assertEqual(status,200)
+        self.assertEqual(self.call("/v1/send",quick,tb)[1]["id"],data["id"])
+        self.assertEqual(self.call("/v1/send",dict(quick,client_id="other-quick-id"),tb)[0],409)
+        self.assertEqual(self.call("/v1/send",dict(quick,client_id="invalid-quick-id",reply=second,body="invalid"),tb)[0],400)
+        self.assertEqual({r["id"] for r in self.call("/v1/pending-replies",token=tb)[1]["pending"]},{second,group})
+        group_quick=dict(quick,target=0,reply=group,client_id="group-quick-reply")
+        self.assertEqual(self.call("/v1/send",group_quick,tb)[0],200)
+        group_rows=[r for r in center(ta)["sent"] if r["id"]==group]
+        self.assertEqual({r["recipient_id"]:bool(r["replied"]) for r in group_rows},{b:True,c:False})
+        self.assertEqual({r["id"] for r in self.call("/v1/pending-replies",token=tc)[1]["pending"]},{group})
+        d,td=self.account("d@example.com","D")
+        self.assertEqual(center(td)["received"],[])
+        self.assertEqual(self.call("/v1/send",dict(group_quick,client_id="second-group-reply",reply=group),tc)[0],200)
+        history=self.call("/v1/history",{"target":0},td)[1]["messages"]
+        self.assertTrue(history)
+        self.assertTrue(all(r["reply_preview"] is None for r in history))
 
     def test_admin_invites_and_members(self):
         with server.db() as c:

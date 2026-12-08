@@ -110,9 +110,12 @@ def message_rows(c,uid,target):
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id) AS recipients,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND delivered>0) AS delivered,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND seen>0) AS seen,
-      (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND replied>0) AS replied
+      (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND replied>0) AS replied,
+      COALESCE(r.replied,0) AS my_replied,
+      (SELECT substr(p.body,1,160) FROM messages p WHERE p.id=m.reply AND
+        (p.sender=? OR EXISTS(SELECT 1 FROM receipts pr WHERE pr.mid=p.id AND pr.uid=?))) AS reply_preview
       FROM messages m JOIN accounts a ON a.id=m.sender LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
-      WHERE {where} ORDER BY m.id DESC LIMIT 100""",(uid,*args)).fetchall()
+      WHERE {where} ORDER BY m.id DESC LIMIT 100""",(uid,uid,uid,*args)).fetchall()
     return [dict(r) for r in reversed(rows)]
 def conversations(c,uid):
     contacts=[{"id":0,"name":"Família"}]+[dict(r) for r in c.execute("SELECT id,name FROM accounts WHERE id!=? AND id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY name",(uid,))]
@@ -166,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
     def landing(self):
         content="""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
         <title>FamilyChat</title><style>body{font:16px system-ui,sans-serif;background:#f2f6f5;color:#16302b;margin:0;padding:32px}main{max-width:460px;margin:8vh auto;background:white;padding:32px;border-radius:20px}h1{color:#176b61}a{display:block;background:#176b61;color:white;padding:14px;border-radius:10px;text-align:center;text-decoration:none;font-weight:600}small{color:#45635b}</style>
-        <main><h1>FamilyChat</h1><p>Mensagens privadas para sua família.</p><a href="/download/familychat.apk">Baixar aplicativo Android</a><p>Android 8 ou superior. Para criar uma conta, solicite um convite ao responsável pela família.</p><small>Versão 0.11.0. Instalação direta, fora da Play Store.</small></main></html>""".encode()
+        <main><h1>FamilyChat</h1><p>Mensagens privadas para sua família.</p><a href="/download/familychat.apk">Baixar aplicativo Android</a><p>Android 8 ou superior. Para criar uma conta, solicite um convite ao responsável pela família.</p><small>Versão 0.12.0. Instalação direta, fora da Play Store.</small></main></html>""".encode()
         self.send_response(200)
         self.send_header("Content-Type","text/html; charset=utf-8")
         self.send_header("Content-Length",str(len(content)))
@@ -298,10 +301,22 @@ class Handler(BaseHTTPRequestHandler):
                         FROM receipts r JOIN messages m ON m.id=r.mid JOIN accounts a ON a.id=m.sender
                         WHERE r.uid=? AND r.replied=0 AND m.important=1 AND m.created>=?
                         AND m.sender NOT IN (SELECT uid FROM disabled_accounts)
-                        AND NOT EXISTS (SELECT 1 FROM messages s WHERE s.sender=r.uid AND s.id>m.id
-                            AND s.target=CASE WHEN m.target=0 THEN 0 ELSE m.sender END)
                         ORDER BY m.id DESC LIMIT 50""",(uid,now()-86400)).fetchall()
                     result={"pending":[dict(r) for r in rows]}
+                elif path=="/v1/reply-requests" and method=="GET":
+                    # A sender sees their own requests and recipient receipts; a recipient
+                    # sees only their own receipt, never another member's private status.
+                    query="""SELECT m.id,m.sender,m.target,m.body,m.created,
+                        a.name AS sender_name,r.uid AS recipient_id,b.name AS recipient_name,
+                        r.delivered,r.seen,r.replied,
+                        EXISTS(SELECT 1 FROM disabled_accounts d WHERE d.uid=r.uid) AS disabled
+                        FROM messages m JOIN receipts r ON r.mid=m.id
+                        JOIN accounts a ON a.id=m.sender JOIN accounts b ON b.id=r.uid
+                        WHERE m.important=1 AND {}=?
+                        ORDER BY (r.replied>0),m.id DESC,r.uid LIMIT 100"""
+                    sent=c.execute(query.format("m.sender"),(uid,)).fetchall()
+                    received=c.execute(query.format("r.uid"),(uid,)).fetchall()
+                    result={"sent":[dict(r) for r in sent],"received":[dict(r) for r in received]}
                 elif path=="/v1/media" and method=="POST":
                     mid=integer(data.get("id"),1)
                     row=c.execute("""SELECT a.kind,a.content FROM attachments a JOIN messages m ON m.id=a.mid
@@ -330,6 +345,8 @@ class Handler(BaseHTTPRequestHandler):
                     important=data.get("important",False)
                     client=data.get("client_id")
                     reply=data.get("reply")
+                    quick=data.get("quick_reply",False)
+                    require(type(quick) is bool)
                     kind=data.get("media_kind")
                     attachment=None
                     if kind is not None:
@@ -346,23 +363,21 @@ class Handler(BaseHTTPRequestHandler):
                     require(bool(recipients),404,"Nenhum destinatário")
                     if reply is not None:
                         integer(reply,1)
-                        parent=c.execute("SELECT m.sender,m.target FROM messages m JOIN receipts r ON r.mid=m.id WHERE r.uid=? AND m.id=?",(uid,reply)).fetchone()
+                        parent=c.execute("SELECT m.sender,m.target,m.important,r.replied FROM messages m JOIN receipts r ON r.mid=m.id WHERE r.uid=? AND m.id=?",(uid,reply)).fetchone()
                         require(parent is not None and (parent["target"]==0 and target==0 or parent["target"]==uid and target==parent["sender"]),403,"Resposta inválida")
+                    if quick:
+                        require(reply is not None and parent["important"]==1 and not important and kind is None and body.strip() in ("Estou bem 👍","OK 👍","Já vou","Estou ocupado"),400,"Resposta rápida inválida")
                     previous=c.execute("SELECT id FROM messages WHERE sender=? AND client_id=?",(uid,client)).fetchone()
                     if previous: mid=previous["id"]
                     else:
+                        if quick: require(parent["replied"]==0,409,"Este pedido já foi respondido")
                         if attachment is not None:
                             used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
                             require(used+len(attachment)<=128*1048576,413,"Armazenamento de mídias cheio")
                         mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,?,?,?,?)",(uid,target,body.strip(),int(important),reply,now(),client)).lastrowid
                         if attachment is not None: c.execute("INSERT INTO attachments VALUES(?,?,?)",(mid,kind,attachment))
                         c.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)",[(mid,r) for r in recipients])
-                        if reply is not None: c.execute("UPDATE receipts SET replied=?,seen=?,delivered=? WHERE uid=? AND mid=?",(now(),now(),now(),uid,reply))
-                        c.execute("""UPDATE receipts SET replied=?,seen=MAX(seen,?),delivered=MAX(delivered,?)
-                            WHERE uid=? AND replied=0 AND mid IN
-                            (SELECT id FROM messages WHERE important=1 AND id<? AND
-                             ((target=0 AND ?=0) OR (target=? AND sender=?)))""",
-                            (now(),now(),now(),uid,mid,target,uid,target))
+                        if reply is not None: c.execute("UPDATE receipts SET replied=CASE WHEN replied=0 THEN ? ELSE replied END,seen=MAX(seen,?),delivered=MAX(delivered,?) WHERE uid=? AND mid=?",(now(),now(),now(),uid,reply))
                     result={"id":mid}
                 elif path=="/v1/logout" and method=="POST":
                     c.execute("DELETE FROM sessions WHERE digest=?",(digest(self.headers["Authorization"][7:]),))

@@ -42,11 +42,14 @@ final class Api {
     static void setRepeatRequests(Context c,boolean enabled){if(isAdmin(c))prefs(c).edit().putBoolean(reminderKey(c),enabled).apply();}
     static class Failure extends IOException {final int status;Failure(int s,String m){super(m);status=s;}}
     static JSONObject call(Context c,String path,JSONObject body,boolean auth) throws Exception {
+        return callSession(c,path,body,auth?token(c):null);
+    }
+    static JSONObject callSession(Context c,String path,JSONObject body,String session) throws Exception {
         URL url=new URL(endpoint(c)+path);if(!"https".equals(url.getProtocol()))throw new IOException("HTTPS obrigatório");
         HttpsURLConnection h=(HttpsURLConnection)url.openConnection();
         h.setInstanceFollowRedirects(false);h.setConnectTimeout(10000);h.setReadTimeout(30000);
         h.setRequestProperty("Accept","application/json");
-        if(auth){String t=token(c);if(t.isEmpty())throw new Failure(401,"Entre novamente");h.setRequestProperty("Authorization","Bearer "+t);}
+        if(session!=null){if(session.isEmpty())throw new Failure(401,"Entre novamente");h.setRequestProperty("Authorization","Bearer "+session);}
         try{
             if(body!=null){h.setRequestMethod("POST");h.setDoOutput(true);h.setRequestProperty("Content-Type","application/json");byte[] b=body.toString().getBytes(StandardCharsets.UTF_8);h.setFixedLengthStreamingMode(b.length);try(OutputStream o=h.getOutputStream()){o.write(b);}}
             int status=h.getResponseCode();InputStream in=status>=400?h.getErrorStream():h.getInputStream();

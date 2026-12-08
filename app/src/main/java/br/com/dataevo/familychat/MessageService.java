@@ -20,7 +20,8 @@ public class MessageService extends Service {
     volatile boolean running;Thread worker; final Handler main=new Handler(Looper.getMainLooper());View overlay;WindowManager wm;
     private static MessageService active;
     private final java.util.concurrent.ExecutorService reminders=java.util.concurrent.Executors.newSingleThreadExecutor();
-    private long generation=0,overlayTarget=-1;
+    private long generation=0,overlayTarget=-1,overlayMid=0;
+    private final java.util.Set<Long> quickSending=new java.util.HashSet<>();
     private final Runnable recheck=()->checkPending(0);
     static void foreground(){MessageService s=active;if(s!=null){s.generation++;s.main.removeCallbacks(s.recheck);s.removeOverlay();}}
     static void background(){MessageService s=active;if(s!=null)s.scheduleRecheck(1500);}
@@ -71,10 +72,41 @@ public class MessageService extends Service {
         NotificationChannel urgent=new NotificationChannel(IMPORTANT,"Solicitações de resposta",NotificationManager.IMPORTANCE_HIGH);urgent.enableVibration(true);urgent.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);nm.createNotificationChannel(urgent);
     }
     PendingIntent open(JSONObject e){long mid=e.optLong("id"),dest=e.optLong("target")==0?0:e.optLong("sender");Intent i=new Intent(this,MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_SINGLE_TOP|Intent.FLAG_ACTIVITY_CLEAR_TOP);if(mid>0)i.putExtra("target",dest).putExtra("reply",mid).putExtra("name",dest==0?"Família":e.optString("sender_name"));return PendingIntent.getActivity(this,(int)(mid&0x7fffffff),i,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);}
+    static final String QUICK_ACTION="br.com.dataevo.familychat.QUICK_REPLY";
+    PendingIntent quickIntent(JSONObject e,int index){
+        long mid=e.optLong("id"),dest=e.optLong("target")==0?0:e.optLong("sender"),uid=Api.prefs(this).getLong("uid",0);
+        Intent i=new Intent(this,MessageService.class).setAction(QUICK_ACTION).setData(android.net.Uri.parse("familychat://quick/"+uid+"/"+mid+"/"+index))
+            .putExtra("uid",uid).putExtra("mid",mid).putExtra("dest",dest).putExtra("index",index);
+        return PendingIntent.getService(this,0,i,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
+    }
+    Notification.Action quickAction(JSONObject e,int index){
+        Notification.Action.Builder b=new Notification.Action.Builder(null,QuickReplies.OPTIONS[index],quickIntent(e,index));
+        if(Build.VERSION.SDK_INT>=31)b.setAuthenticationRequired(true);
+        return b.build();
+    }
+    void sendQuick(long uid,long mid,long dest,int index){
+        if(uid<=0||uid!=Api.prefs(this).getLong("uid",0)||mid<=0||dest<0||!QuickReplies.valid(index)||quickSending.contains(mid))return;
+        if(getSystemService(KeyguardManager.class).isKeyguardLocked()){Toast.makeText(this,"Desbloqueie para responder",Toast.LENGTH_SHORT).show();return;}
+        final String session=Api.token(this);if(session.isEmpty())return;
+        quickSending.add(mid);
+        reminders.execute(()->{
+            String feedback;boolean done=false;
+            try{Api.callSession(this,"/v1/send",Api.obj("target",dest,"body",QuickReplies.OPTIONS[index],"important",false,"client_id",QuickReplies.clientId(mid,index),"reply",mid,"quick_reply",true),session);done=true;feedback="Resposta enviada";}
+            catch(Exception ex){if(ex instanceof Api.Failure&&((Api.Failure)ex).status==409){done=true;feedback="Pedido já respondido";}else feedback="Não foi possível enviar a resposta. Tente novamente.";}
+            final boolean resolved=done;final String message=feedback;
+            main.post(()->{quickSending.remove(mid);if(!session.equals(Api.token(this)))return;
+                if(resolved){generation++;if(overlayMid==mid)removeOverlay();getSystemService(NotificationManager.class).cancel(notificationId(mid));scheduleRecheck(1500);}
+                Toast.makeText(this,message,Toast.LENGTH_SHORT).show();
+            });
+        });
+    }
+    int notificationId(long mid){return (int)(mid%2147483600)+10;}
     @Override public int onStartCommand(Intent i,int flags,int id){
         if(Api.token(this).isEmpty()||!Api.prefs(this).getBoolean("background",false)){stopSelf();return START_NOT_STICKY;}
         Notification n=new Notification.Builder(this,CONNECTION).setSmallIcon(R.drawable.ic_familychat_notification).setLargeIcon(notificationLogo()).setColor(0xff7626c9).setContentTitle("FamilyChat conectado").setContentText("Toque para abrir ou desativar a conexão").setContentIntent(open(new JSONObject())).setOngoing(true).setVisibility(Notification.VISIBILITY_SECRET).build();startForeground(1,n);
-        if(!running){running=true;worker=new Thread(this::loop,"FamilyChatMessages");worker.start();scheduleRecheck(1500);}return START_NOT_STICKY;
+        if(!running){running=true;worker=new Thread(this::loop,"FamilyChatMessages");worker.start();scheduleRecheck(1500);}
+        if(i!=null&&QUICK_ACTION.equals(i.getAction()))sendQuick(i.getLongExtra("uid",0),i.getLongExtra("mid",0),i.getLongExtra("dest",-1),i.getIntExtra("index",-1));
+        return START_NOT_STICKY;
     }
     void loop(){long cursor=Api.prefs(this).getLong("cursor",0);long delay=1000;
         while(running&&!Thread.currentThread().isInterrupted()){
@@ -85,9 +117,11 @@ public class MessageService extends Service {
             }catch(Exception e){if(e instanceof Api.Failure&&((Api.Failure)e).status==401){main.post(this::stopSelf);return;}try{Thread.sleep(delay);}catch(InterruptedException x){return;}delay=Math.min(60000,delay*2);}
         }
     }
-    void notifyMessage(JSONObject e){if(!running)return;boolean urgent=e.optInt("important")!=0;int id=(int)(e.optLong("id")%2147483600)+10;
-        Notification n=new Notification.Builder(this,urgent?IMPORTANT:NORMAL).setSmallIcon(R.drawable.ic_familychat_notification).setLargeIcon(notificationLogo()).setColor(0xff7626c9).setContentTitle(e.optString("sender_name","FamilyChat")).setContentText(urgent?"Solicitou uma resposta":"Nova mensagem").setContentIntent(open(e)).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE).addAction(new Notification.Action.Builder(null,"Responder",open(e)).build()).build();
-        getSystemService(NotificationManager.class).notify(id,n);
+    void notifyMessage(JSONObject e){if(!running)return;boolean urgent=e.optInt("important")!=0;int id=notificationId(e.optLong("id"));
+        Notification.Builder b=new Notification.Builder(this,urgent?IMPORTANT:NORMAL).setSmallIcon(R.drawable.ic_familychat_notification).setLargeIcon(notificationLogo()).setColor(0xff7626c9).setContentTitle(e.optString("sender_name","FamilyChat")).setContentText(urgent?"Solicitou uma resposta":"Nova mensagem").setContentIntent(open(e)).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE);
+        if(urgent){b.addAction(quickAction(e,0));b.addAction(quickAction(e,2));}
+        b.addAction(new Notification.Action.Builder(null,"Responder",open(e)).build());
+        getSystemService(NotificationManager.class).notify(id,b.build());
         if(urgent)checkPending(e.optLong("id"));
     }
     int dp(int n){return (int)(getResources().getDisplayMetrics().density*n+.5f);}
@@ -116,14 +150,22 @@ public class MessageService extends Service {
         TextView body=overlayText(e.optString("body","Nova mensagem"),16,0xffedf3f5,false);body.setMaxLines(4);body.setEllipsize(TextUtils.TruncateAt.END);body.setBackground(shape(0xff202f35,12));body.setPadding(dp(12),dp(10),dp(12),dp(10));
         LinearLayout.LayoutParams bodyParams=new LinearLayout.LayoutParams(-1,-2);bodyParams.topMargin=dp(14);bodyParams.bottomMargin=dp(14);box.addView(body,bodyParams);
         Button respond=overlayButton("Responder",true);box.addView(respond,new LinearLayout.LayoutParams(-1,dp(50)));
+        if(getResources().getDisplayMetrics().heightPixels>=dp(580)&&getResources().getConfiguration().fontScale<=1.3f){
+            TextView quickTitle=overlayText("Respostas rápidas",12,0xff9eafb6,true);quickTitle.setPadding(0,dp(10),0,dp(4));box.addView(quickTitle);
+            long uid=Api.prefs(this).getLong("uid",0),dest=e.optLong("target")==0?0:e.optLong("sender");
+            for(int j=0;j<QuickReplies.OPTIONS.length;j+=2){LinearLayout row=new LinearLayout(this);
+                for(int k=j;k<j+2;k++){final int choice=k;Button quick=overlayButton(QuickReplies.OPTIONS[k],false);quick.setContentDescription("Enviar "+QuickReplies.OPTIONS[k]);LinearLayout.LayoutParams qp=new LinearLayout.LayoutParams(0,dp(48),1);qp.setMargins(dp(2),dp(2),dp(2),dp(2));row.addView(quick,qp);quick.setOnClickListener(v->sendQuick(uid,mid,dest,choice));}
+                box.addView(row);
+            }
+        }
         if(canRepeat){TextView hint=overlayText("Fechar adia o lembrete por 1 min.",12,0xff9eafb6,false);hint.setGravity(Gravity.CENTER);hint.setPadding(0,dp(8),0,0);box.addView(hint);}
         respond.setOnClickListener(v->{removeOverlay();try{open(e).send();}catch(Exception ignored){}});
         WindowManager.LayoutParams p=new WindowManager.LayoutParams(width,-2,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,PixelFormat.TRANSLUCENT);p.gravity=Gravity.CENTER;
-        wm.addView(box,p);overlay=box;overlayTarget=e.optLong("target")==0?0:e.optLong("sender");
+        wm.addView(box,p);overlay=box;overlayMid=mid;overlayTarget=e.optLong("target")==0?0:e.optLong("sender");
         Api.prefs(this).edit().putInt(alertKey(mid)+"_count",shown(mid)+1).putLong(alertKey(mid)+"_next",0).apply();
         main.postDelayed(()->{if(overlay==box)snoozeRequest(mid);},ReminderPolicy.CARD_MS);
         }catch(Exception ignored){removeOverlay();}
     }
-    void removeOverlay(){overlayTarget=-1;if(overlay!=null&&wm!=null){try{wm.removeView(overlay);}catch(Exception ignored){}overlay=null;}}
+    void removeOverlay(){overlayMid=0;overlayTarget=-1;if(overlay!=null&&wm!=null){try{wm.removeView(overlay);}catch(Exception ignored){}overlay=null;}}
     @Override public void onDestroy(){running=false;if(active==this)active=null;generation++;reminders.shutdownNow();if(worker!=null)worker.interrupt();main.removeCallbacksAndMessages(null);removeOverlay();super.onDestroy();}
 }

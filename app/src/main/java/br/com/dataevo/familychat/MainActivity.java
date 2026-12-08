@@ -159,6 +159,43 @@ public class MainActivity extends Activity {
             runOnUiThread(()->{if(logged&&!isFinishing())showFamily(data);});
         }catch(Exception e){runOnUiThread(()->error(e));}});
     }
+    void requestCenter(){
+        if(!logged||!listing)return;
+        final String session=Api.token(this);
+        io.execute(()->{try{
+            JSONObject data=Api.callSession(this,"/v1/reply-requests",null,session);
+            runOnUiThread(()->{if(logged&&listing&&session.equals(Api.token(this))&&!isFinishing())showRequests(data);});
+        }catch(Exception ex){runOnUiThread(()->{if(session.equals(Api.token(this)))error(ex);});}});
+    }
+    String requestStatus(JSONObject r){
+        if(r.optLong("replied")>0)return "Respondida";
+        if(r.optInt("disabled")!=0)return "Conta bloqueada";
+        if(r.optLong("seen")>0)return "Lida • aguardando resposta";
+        if(r.optLong("delivered")>0)return "Entregue • aguardando resposta";
+        return "Enviada • aguardando entrega";
+    }
+    void showRequests(JSONObject data){
+        ScrollView sc=new ScrollView(this);LinearLayout panel=vertical();panel.setPadding(dp(16),dp(8),dp(16),dp(12));sc.addView(panel);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Solicitações de resposta").setView(sc).setPositiveButton("Fechar",null).create();
+        for(String section:new String[]{"received","sent"}){
+            boolean incoming=section.equals("received");JSONArray rows=data.optJSONArray(section);
+            TextView title=text(incoming?"Recebidas":"Enviadas",18);title.setTextColor(ACCENT);title.setTypeface(null,Typeface.BOLD);title.setPadding(0,dp(12),0,dp(8));panel.addView(title);
+            if(rows==null||rows.length()==0){panel.addView(text("Nenhuma solicitação.",14));continue;}
+            for(int j=0;j<rows.length();j++){
+                JSONObject r=rows.optJSONObject(j);if(r==null)continue;long mid=r.optLong("id"),dest=r.optLong("target")==0?0:incoming?r.optLong("sender"):r.optLong("target");
+                String name=dest==0?"Família":incoming?r.optString("sender_name"):r.optString("recipient_name");
+                LinearLayout card=vertical();card.setBackground(rounded(SURFACE,12));card.setPadding(dp(12),dp(10),dp(12),dp(10));
+                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.bottomMargin=dp(8);panel.addView(card,lp);
+                String who=incoming?"De "+r.optString("sender_name"):"Para "+r.optString("recipient_name");
+                TextView person=text(who+(dest==0?" • Família":""),15);person.setTypeface(null,Typeface.BOLD);card.addView(person);
+                TextView body=text(r.optString("body"),15);body.setMaxLines(3);body.setEllipsize(android.text.TextUtils.TruncateAt.END);card.addView(body);
+                TextView state=text(requestStatus(r)+" • "+new SimpleDateFormat("dd/MM HH:mm",Locale.getDefault()).format(new Date(r.optLong("created")*1000)),12);state.setTextColor(r.optLong("replied")>0?ACCENT:0xffffcc80);card.addView(state);
+                if(incoming&&r.optLong("replied")==0){Button answer=button("Responder");card.addView(answer);answer.setOnClickListener(v->{if(!logged||!listing||busy)return;dialog.dismiss();target=dest;targetName=name;reply=mid;chat();});}
+            }
+        }
+        TextView info=text("Até 100 registros por seção, com pendências primeiro. Uma resposta vinculada resolve somente o pedido escolhido.",12);info.setTextColor(MUTED);panel.addView(info);
+        dialog.show();
+    }
     void showFamily(JSONObject data){
         ScrollView sc=new ScrollView(this);LinearLayout panel=vertical();panel.setPadding(dp(18),dp(8),dp(18),dp(12));sc.addView(panel);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Gerenciar família").setView(sc).setNegativeButton("Fechar",null).create();
@@ -231,7 +268,7 @@ public class MainActivity extends Activity {
         TextView title=text("FamilyChat",24);title.setTextColor(Color.WHITE);title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(48),1));title.setGravity(Gravity.CENTER_VERTICAL);
         Button settingsButton=iconButton("⋮","Menu de opções",GREEN);header.addView(settingsButton,new LinearLayout.LayoutParams(dp(48),dp(48)));root.addView(header);
         final boolean[] admin={false};
-        settingsButton.setOnClickListener(v->{if(!logged||!listing)return;PopupMenu menu=new PopupMenu(this,settingsButton);menu.getMenu().add(0,1,0,"Configurações");if(admin[0])menu.getMenu().add(0,2,1,"Gerenciar família");menu.setOnMenuItemClickListener(item->{if(item.getItemId()==1){settings();return true;}if(item.getItemId()==2&&admin[0]){family();return true;}return false;});menu.show();});
+        settingsButton.setOnClickListener(v->{if(!logged||!listing)return;PopupMenu menu=new PopupMenu(this,settingsButton);menu.getMenu().add(0,3,0,"Solicitações de resposta");menu.getMenu().add(0,1,1,"Configurações");if(admin[0])menu.getMenu().add(0,2,2,"Gerenciar família");menu.setOnMenuItemClickListener(item->{if(item.getItemId()==3){requestCenter();return true;}if(item.getItemId()==1){settings();return true;}if(item.getItemId()==2&&admin[0]){family();return true;}return false;});menu.show();});
         TextView section=text("Conversas",18);section.setTextColor(ACCENT);section.setTypeface(null,Typeface.BOLD);section.setPadding(dp(16),dp(14),dp(16),dp(12));root.addView(section);
         ScrollView list=new ScrollView(this);conversationRows=vertical();list.addView(conversationRows);root.addView(list,new LinearLayout.LayoutParams(-1,0,1));
         TextView loading=text("Carregando conversas…",14);loading.setPadding(dp(16),dp(16),dp(16),dp(16));conversationRows.addView(loading);
@@ -371,15 +408,20 @@ public class MainActivity extends Activity {
             LinearLayout bubble=vertical();bubble.setPadding(dp(12),dp(8),dp(12),dp(8));android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();bg.setColor(own?0xff16483e:SURFACE);bg.setCornerRadius(dp(12));bubble.setBackground(bg);
             LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.gravity=own?Gravity.END:Gravity.START;p.setMargins(dp(4),dp(4),dp(4),dp(4));messages.addView(bubble,p);
             TextView label=text((own?"Você":m.optString("sender_name"))+(m.optInt("important")!=0?" • Importante":""),12);label.setTypeface(null,Typeface.BOLD);bubble.addView(label);
+            if(!m.isNull("reply_preview")&&m.has("reply_preview")){TextView quote=text("↳ "+m.optString("reply_preview"),12);quote.setTextColor(MUTED);quote.setMaxWidth(dp(260));quote.setMaxLines(2);quote.setEllipsize(android.text.TextUtils.TruncateAt.END);quote.setPadding(dp(6),dp(4),dp(6),dp(4));quote.setBackground(rounded(0xff25433f,6));bubble.addView(quote);}
             if(m.optInt("important")!=0){TextView flag=text("! Resposta solicitada",11);flag.setTextColor(0xffffcc80);bubble.addView(flag);}
             String kind=m.optString("media_kind","");
             if(kind.equals("image"))imageBubble(bubble,mid);
             else if(kind.equals("audio")){LinearLayout voice=new LinearLayout(this);voice.setGravity(Gravity.CENTER_VERTICAL);Button play=iconButton("▶","Reproduzir áudio",ACCENT);voice.addView(play,new LinearLayout.LayoutParams(dp(42),dp(42)));TextView wave=text("Mensagem de voz",14);wave.setPadding(dp(10),0,dp(8),0);wave.setTextColor(ACCENT);voice.addView(wave);Button stop=iconButton("■","Parar áudio",ACCENT);voice.addView(stop,new LinearLayout.LayoutParams(dp(36),dp(36)));bubble.addView(voice);play.setOnClickListener(v->playVoice(mid,play));stop.setOnClickListener(v->stopAudio());}
             else{TextView body=text(m.optString("body"),16);body.setMaxWidth(dp(280));bubble.addView(body);}
             String time=new SimpleDateFormat("HH:mm",Locale.getDefault()).format(new Date(m.optLong("created")*1000));
-            String receipt=own?(m.optInt("replied")>0?" · Respondida":m.optInt("seen")>=m.optInt("recipients")&&m.optInt("seen")>0?" ✓✓":m.optInt("delivered")>=m.optInt("recipients")&&m.optInt("delivered")>0?" ✓✓":" ✓"):"";
+            int recipients=m.optInt("recipients"),answered=m.optInt("replied");
+            String receipt=own?(m.optInt("important")!=0&&recipients>0?" · "+answered+"/"+recipients+" respostas":answered>0?" · Respondida":m.optInt("seen")>=recipients&&m.optInt("seen")>0?" ✓✓":m.optInt("delivered")>=recipients&&m.optInt("delivered")>0?" ✓✓":" ✓"):"";
             TextView stamp=text(time+receipt,11);stamp.setGravity(Gravity.END);stamp.setTextColor(own&&m.optInt("seen")>0?0xff74c9ff:MUTED);bubble.addView(stamp);
-            if(!own){if(visible)read.put(mid);bubble.setOnLongClickListener(v->{reply=mid;updateTitle();input.requestFocus();return true;});}
+            if(!own){if(visible)read.put(mid);bubble.setOnLongClickListener(v->{reply=mid;updateTitle();input.requestFocus();return true;});
+                if(m.optInt("important")!=0&&m.has("my_replied")&&m.optLong("my_replied")==0){Button answer=button("Responder");bubble.addView(answer);answer.setOnClickListener(v->{reply=mid;updateTitle();input.requestFocus();});}
+                else if(m.optInt("important")!=0&&m.optLong("my_replied")>0){TextView resolved=text("✓ Respondida",11);resolved.setTextColor(ACCENT);bubble.addView(resolved);}
+            }
         }
         if(a.length()==0)messages.addView(text("Nenhuma mensagem ainda.",15));scroll.post(()->scroll.scrollTo(0,atBottom?Math.max(0,messages.getHeight()-scroll.getHeight()):oldY));
         if(read.length()>0)io.execute(()->{try{Api.call(this,"/v1/ack",Api.obj("ids",read,"seen",true),true);}catch(Exception ignored){}});
