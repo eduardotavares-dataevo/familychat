@@ -91,6 +91,68 @@ class FamilyChatTest(unittest.TestCase):
         with server.db() as db: db.execute("UPDATE messages SET created=? WHERE id=?",(server.now()-86401,group))
         self.assertEqual(pending(tc),[])
 
+    def test_search_respects_membership_and_unicode(self):
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        c,tc=self.account("c@example.com","C")
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"Atenção, família!","client_id":"search-direct-1"},ta)[0],200)
+        self.assertEqual(self.call("/v1/send",{"target":0,"body":"Segredo antigo","client_id":"search-group-1"},ta)[0],200)
+        d,td=self.account("d@example.com","D")
+        for token,target in ((ta,b),(tb,a)):
+            status,r=self.call("/v1/search",{"target":target,"query":"ATENÇÃO"},token)
+            self.assertEqual(status,200)
+            self.assertEqual(len(r["messages"]),1)
+        self.assertEqual(self.call("/v1/search",{"target":a,"query":"atenção"},tc)[1]["messages"],[])
+        self.assertEqual(self.call("/v1/search",{"target":0,"query":"Segredo"},td)[1]["messages"],[])
+        self.assertEqual(self.call("/v1/search",{"target":a,"query":""},tb)[0],400)
+        self.assertEqual(self.call("/v1/search",{"target":a,"query":"%' OR 1=1 --"},tb)[1]["messages"],[])
+        self.assertEqual(self.call("/v1/search",{"target":b,"query":"atenção"})[0],401)
+
+    def test_recovery_and_session_revocation(self):
+        a,ta=self.account("a@example.com","Admin")
+        b,tb=self.account("b@example.com","B")
+        c,tc=self.account("c@example.com","C")
+        with server.db() as db: db.execute("INSERT INTO administrators VALUES(?)",(a,))
+        credentials={"email":"b@example.com","password":"test-password-123"}
+        tb2=self.call("/v1/login",credentials)[1]["token"]
+        self.assertEqual(self.call("/v1/sessions/revoke-others",{},tb)[0],200)
+        self.assertEqual(self.call("/v1/me",token=tb2)[0],401)
+        self.assertEqual(self.call("/v1/me",token=tb)[0],200)
+        self.assertEqual(self.call("/v1/admin/recovery",{"id":b},tc)[0],403)
+        self.assertEqual(self.call("/v1/admin/recovery",{"id":a},ta)[0],403)
+        first=self.call("/v1/admin/recovery",{"id":b},ta)[1]["code"]
+        second=self.call("/v1/admin/recovery",{"id":b},ta)[1]["code"]
+        reset={"email":"b@example.com","code":first,"password":"new-password-456"}
+        self.assertEqual(self.call("/v1/recover",reset)[0],403)
+        reset["code"]=second
+        self.assertEqual(self.call("/v1/recover",reset)[0],200)
+        self.assertEqual(self.call("/v1/recover",reset)[0],403)
+        self.assertEqual(self.call("/v1/me",token=tb)[0],401)
+        self.assertEqual(self.call("/v1/login",credentials)[0],401)
+        credentials["password"]="new-password-456"
+        tb3=self.call("/v1/login",credentials)[1]["token"]
+        self.assertEqual(self.call("/v1/password",{"current":"wrong","password":"another-password"},tb3)[0],403)
+        self.assertEqual(self.call("/v1/password",{"current":"new-password-456","password":"another-password"},tb3)[0],200)
+        self.assertEqual(self.call("/v1/me",token=tb3)[0],200)
+
+    def test_backup_restores_real_records_without_touching_source(self):
+        from backup import verified_backup
+        import sqlite3
+        from contextlib import closing
+        a,ta=self.account("a@example.com","A")
+        b,tb=self.account("b@example.com","B")
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"Persistência","client_id":"backup-test-1"},ta)[0],200)
+        folder=Path(self.tmp.name)/"snapshots"
+        snapshot=verified_backup(server.DB,folder,retention=2)
+        with closing(sqlite3.connect(snapshot)) as db:
+            self.assertEqual(db.execute("SELECT body FROM messages").fetchone()[0],"Persistência")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM accounts").fetchone()[0],2)
+        self.assertEqual(snapshot.stat().st_mode & 0o777,0o600)
+        verified_backup(server.DB,folder,retention=2)
+        verified_backup(server.DB,folder,retention=2)
+        self.assertEqual(len(list(folder.glob("familychat-*.sqlite3"))),2)
+        self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["messages"][0]["body"],"Persistência")
+
     def test_request_center_and_quick_reply(self):
         a,ta=self.account("a@example.com","A")
         b,tb=self.account("b@example.com","B")

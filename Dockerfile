@@ -3,6 +3,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 FAMILYCHAT_DB=/data/chat.sqlite
 WORKDIR /app
 RUN mkdir /data && chown 10001:10001 /data
 COPY server/server.py /app/server.py
+COPY server/backup.py /app/backup.py
 COPY release/familychat.apk /app/familychat.apk
 USER 10001:10001
 EXPOSE 7861

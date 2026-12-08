@@ -8,7 +8,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8 ou superior">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-0.13.0-087b66" alt="Versão 0.13.0">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-0.15.0-087b66" alt="Versão 0.15.0">
   <img src="https://img.shields.io/badge/tema-dark-17272d" alt="Tema escuro">
   <img src="https://img.shields.io/badge/acesso-por%20convite-7626c9" alt="Acesso por convite">
 </p>
@@ -53,6 +53,10 @@ O acesso é restrito a contas cadastradas por convite. O aplicativo é nativo pa
 | Central de solicitações | Acompanhar pedidos recebidos e enviados, com status individual por destinatário. |
 | Envio offline | Guardar texto, imagens e áudio na fila criptografada e tentar enviar ao recuperar a conexão. |
 | Histórico offline | Consultar listas e conversas sincronizadas recentemente, mesmo sem internet. |
+| Busca no chat | Localizar mensagens antigas dentro da conversa, com busca sem distinção entre maiúsculas e minúsculas. |
+| Prévia de mídia | Conferir a foto ou ouvir a gravação antes de enviar. |
+| Segurança da conta | Alterar a senha, encerrar outras sessões e recuperar o acesso por código temporário. |
+| Atualizações | Consultar a versão disponível em Configurações e abrir o download oficial. |
 | Alertas centrais | Exibir um cartão de solicitação de resposta fora do app, quando autorizado pelo Android. |
 | Lembretes | Reexibir pedidos pendentes dentro dos limites definidos pelo aplicativo. |
 | Gerenciar família | O administrador pode gerar convites e gerenciar o acesso dos membros. |
@@ -67,6 +71,8 @@ O acesso é restrito a contas cadastradas por convite. O aplicativo é nativo pa
 5. Entre com uma conta existente ou selecione **Tenho um convite** para criar uma conta.
 
 A distribuição é direta, fora da Google Play. Para atualizar, baixe o APK no mesmo endereço e instale sobre a versão anterior, sem desinstalar o aplicativo.
+
+No aplicativo, use **⋮ → Configurações → Verificar atualização do aplicativo**. A instalação continua sendo confirmada pelo Android. O APK é assinado com a mesma chave das versões anteriores.
 
 ## Como criar uma conta
 
@@ -96,11 +102,18 @@ Mantenha o código e a senha em privado. O convite é de uso único.
 Na tela **Conversas**, toque em **Família** para falar no grupo ou no nome de um integrante para conversar individualmente. A seta de voltar retorna à lista.
 
 - **Texto:** digite no campo Mensagem e toque no botão de envio.
-- **Imagem:** toque no botão +, selecione uma foto e confirme o envio. Toque em Ver imagem para visualizar uma foto recebida.
-- **Áudio:** com o campo de texto vazio, toque no microfone, autorize o acesso ao microfone se solicitado, grave e escolha Enviar ou Cancelar. Na conversa, use o botão de reprodução para ouvir.
+- **Imagem:** toque no botão +, selecione uma foto, confira a prévia e confirme o envio. Toque em Ver imagem para visualizar uma foto recebida.
+- **Áudio:** com o campo de texto vazio, toque no microfone, grave, toque em Revisar, ouça se desejar e confirme o envio ou descarte. Na conversa, use os botões de reprodução e parada.
+- **Busca:** toque na lupa da conversa e digite o texto. Os resultados exibem até 100 mensagens com autor e data; requer conexão.
 - **Responder a uma mensagem:** mantenha pressionado um balão recebido e escreva sua resposta.
 
 As imagens são comprimidas; cada mídia tem limite de 1 MiB, e a gravação de voz tem duração máxima de dois minutos.
+
+## Segurança da conta
+
+Em **Configurações**, é possível alterar a senha e encerrar as sessões dos outros aparelhos. Em **Gerenciar família**, o administrador pode gerar um código de recuperação para um membro ativo. Entregue-o privadamente; o código expira em uma hora, só funciona uma vez e substitui o código anterior. Na tela de entrada, escolha **Esqueci minha senha**, informe o e-mail, o código e a nova senha. A recuperação encerra todas as sessões da conta. A recuperação do administrador exige o operador da VPS.
+
+O FamilyChat usa HTTPS e proteção local com o Android Keystore. A criptografia ponta a ponta ainda não foi implementada; o operador do servidor pode acessar o conteúdo armazenado. Consulte [planejamento de segurança e versão estável](docs/ESTABILIDADE.md).
 
 ## Uso sem internet
 

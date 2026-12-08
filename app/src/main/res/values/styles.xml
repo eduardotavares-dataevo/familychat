@@ -1,12 +1,11 @@
 <resources>
-    <style name="FamilyChatDark" parent="android:style/Theme.Material.NoActionBar">
+    <style name="FamilyChatBase" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:colorAccent">#36C9A4</item>
         <item name="android:windowBackground">#101B20</item>
         <item name="android:colorBackground">#101B20</item>
         <item name="android:statusBarColor">#17272D</item>
         <item name="android:navigationBarColor">#101B20</item>
         <item name="android:windowLightStatusBar">false</item>
-        <item name="android:windowLightNavigationBar">false</item>
-        <item name="android:forceDarkAllowed">false</item>
     </style>
+    <style name="FamilyChatDark" parent="FamilyChatBase"/>
 </resources>

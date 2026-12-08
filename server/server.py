@@ -19,6 +19,8 @@ from urllib.parse import urlsplit, parse_qs
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
+VERSION = "0.15.0"
+VERSION_CODE = 15
 LIMITS = {}
 LOCK = threading.Lock()
 WAKE = threading.Condition()
@@ -30,6 +32,7 @@ CREATE TABLE IF NOT EXISTS invite_details(email TEXT PRIMARY KEY REFERENCES invi
 CREATE TABLE IF NOT EXISTS administrators(uid INTEGER PRIMARY KEY REFERENCES accounts(id));
 CREATE TABLE IF NOT EXISTS admin_bootstrap(email TEXT PRIMARY KEY REFERENCES invites(email) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS disabled_accounts(uid INTEGER PRIMARY KEY REFERENCES accounts(id));
+CREATE TABLE IF NOT EXISTS recovery_codes(uid INTEGER PRIMARY KEY REFERENCES accounts(id), digest TEXT NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(digest TEXT PRIMARY KEY, uid INTEGER NOT NULL REFERENCES accounts(id), expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, sender INTEGER NOT NULL REFERENCES accounts(id), target INTEGER NOT NULL, body TEXT NOT NULL, important INTEGER NOT NULL, reply INTEGER REFERENCES messages(id), created INTEGER NOT NULL, client_id TEXT NOT NULL, UNIQUE(sender,client_id));
 CREATE TABLE IF NOT EXISTS receipts(mid INTEGER REFERENCES messages(id), uid INTEGER REFERENCES accounts(id), delivered INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0, replied INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(mid,uid));
@@ -47,6 +50,7 @@ def db():
     DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     conn = sqlite3.connect(DB, timeout=10)
     conn.row_factory = sqlite3.Row
+    conn.create_function("casefold",1,lambda v: v.casefold() if isinstance(v,str) else v, deterministic=True)
     conn.execute("PRAGMA foreign_keys=ON")
     try:
         with conn: yield conn
@@ -78,7 +82,12 @@ def issue(c,uid):
     token=secrets.token_urlsafe(32)
     c.execute("DELETE FROM sessions WHERE expires<?",(now(),))
     c.execute("INSERT INTO sessions VALUES(?,?,?)",(digest(token),uid,now()+30*86400))
+    c.execute("DELETE FROM sessions WHERE uid=? AND digest NOT IN (SELECT digest FROM sessions WHERE uid=? ORDER BY expires DESC,rowid DESC LIMIT 10)",(uid,uid))
     return {"token":token,"uid":uid}
+def recovery_code(c,uid):
+    code=secrets.token_urlsafe(24)
+    c.execute("INSERT INTO recovery_codes VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET digest=excluded.digest,expires=excluded.expires",(uid,digest(code),now()+3600))
+    return code
 def is_admin(c,uid):
     return c.execute("SELECT 1 FROM administrators WHERE uid=?",(uid,)).fetchone() is not None
 def make_invite(c,mail,name="",admin=False):
@@ -98,13 +107,16 @@ def require(ok,status=400,message="Dados inválidos"):
 def integer(value, minimum=0):
     require(type(value) is int and value>=minimum and value<2**63)
     return value
-def message_rows(c,uid,target):
+def message_rows(c,uid,target,query=None):
     if target==0:
         where="m.target=0 AND (m.sender=? OR r.uid=?)"
         args=(uid,uid)
     else:
         where="((m.sender=? AND m.target=?) OR (m.sender=? AND m.target=?))"
         args=(uid,target,target,uid)
+    if query is not None:
+        where=f"({where}) AND instr(casefold(m.body),casefold(?))>0"
+        args=(*args,query)
     rows=c.execute(f"""SELECT m.*,a.name AS sender_name,
       (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id) AS recipients,
@@ -169,7 +181,7 @@ class Handler(BaseHTTPRequestHandler):
     def landing(self):
         content="""<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
         <title>FamilyChat</title><style>body{font:16px system-ui,sans-serif;background:#f2f6f5;color:#16302b;margin:0;padding:32px}main{max-width:460px;margin:8vh auto;background:white;padding:32px;border-radius:20px}h1{color:#176b61}a{display:block;background:#176b61;color:white;padding:14px;border-radius:10px;text-align:center;text-decoration:none;font-weight:600}small{color:#45635b}</style>
-        <main><h1>FamilyChat</h1><p>Mensagens privadas para sua família.</p><a href="/download/familychat.apk">Baixar aplicativo Android</a><p>Android 8 ou superior. Para criar uma conta, solicite um convite ao responsável pela família.</p><small>Versão 0.13.0. Instalação direta, fora da Play Store.</small></main></html>""".encode()
+        <main><h1>FamilyChat</h1><p>Mensagens privadas para sua família.</p><a href="/download/familychat.apk">Baixar aplicativo Android</a><p>Android 8 ou superior. Para criar uma conta, solicite um convite ao responsável pela família.</p><small>Versão 0.15.0. Instalação direta, fora da Play Store.</small></main></html>""".encode()
         self.send_response(200)
         self.send_header("Content-Type","text/html; charset=utf-8")
         self.send_header("Content-Length",str(len(content)))
@@ -200,9 +212,25 @@ class Handler(BaseHTTPRequestHandler):
             path=urlsplit(self.path).path
             if path=="/" and method=="GET": return self.landing()
             if path=="/download/familychat.apk" and method=="GET": return self.download()
+            if path=="/v1/version" and method=="GET":
+                return self.send_json(200,{"version":VERSION,"version_code":VERSION_CODE,"apk_available":APK.is_file()})
             if path=="/health" and method=="GET":
                 with db() as c: c.execute("SELECT 1")
-                return self.send_json(200,{"status":"ok"})
+                return self.send_json(200,{"status":"ok","version":VERSION})
+            if path=="/v1/recover" and method=="POST":
+                data=self.body()
+                mail=email(data.get("email"))
+                require(allow("recover-global",30,60) and allow("recover:"+mail,5,900),429,"Aguarde antes de tentar novamente")
+                code,pw=data.get("code"),data.get("password")
+                require(isinstance(code,str) and 1<=len(code)<=128 and isinstance(pw,str) and 10<=len(pw)<=128)
+                with db() as c:
+                    c.execute("BEGIN IMMEDIATE")
+                    row=c.execute("SELECT a.id,r.digest FROM accounts a JOIN recovery_codes r ON r.uid=a.id WHERE a.email=? AND r.expires>? AND a.id NOT IN (SELECT uid FROM disabled_accounts)",(mail,now())).fetchone()
+                    require(row is not None and hmac.compare_digest(row["digest"],digest(code.strip())),403,"Código inválido ou expirado")
+                    c.execute("UPDATE accounts SET password=? WHERE id=?",(password_hash(pw),row["id"]))
+                    c.execute("DELETE FROM sessions WHERE uid=?",(row["id"],))
+                    c.execute("DELETE FROM recovery_codes WHERE uid=?",(row["id"],))
+                return self.send_json(200,{"ok":True})
             if path in ("/v1/register","/v1/login") and method=="POST":
                 data=self.body()
                 mail=email(data.get("email"))
@@ -227,6 +255,7 @@ class Handler(BaseHTTPRequestHandler):
                         result=issue(c,uid)
                 else:
                     with db() as c:
+                        c.execute("BEGIN IMMEDIATE")
                         row=c.execute("SELECT id,password FROM accounts WHERE email=? AND id NOT IN (SELECT uid FROM disabled_accounts)",(mail,)).fetchone()
                         stored=row["password"] if row else "0"*32+":"+"0"*64
                         actual=password_hash(pw,stored.split(":")[0])
@@ -257,6 +286,23 @@ class Handler(BaseHTTPRequestHandler):
                 self.auth(c)
                 if path=="/v1/me" and method=="GET":
                     result={"admin":is_admin(c,uid)}
+                elif path=="/v1/sessions/revoke-others" and method=="POST":
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    c.execute("DELETE FROM sessions WHERE uid=? AND digest!=?",(uid,digest(self.headers["Authorization"][7:])))
+                    result={"ok":True}
+                elif path=="/v1/password" and method=="POST":
+                    old,new=data.get("current"),data.get("password")
+                    require(isinstance(old,str) and 1<=len(old)<=128 and isinstance(new,str) and 10<=len(new)<=128)
+                    require(allow("password:"+str(uid),5,900),429,"Aguarde antes de tentar novamente")
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    stored=c.execute("SELECT password FROM accounts WHERE id=?",(uid,)).fetchone()[0]
+                    require(hmac.compare_digest(stored,password_hash(old,stored.split(":")[0])),403,"Senha atual incorreta")
+                    c.execute("UPDATE accounts SET password=? WHERE id=?",(password_hash(new),uid))
+                    c.execute("DELETE FROM sessions WHERE uid=? AND digest!=?",(uid,digest(self.headers["Authorization"][7:])))
+                    c.execute("DELETE FROM recovery_codes WHERE uid=?",(uid,))
+                    result={"ok":True}
                 elif path.startswith("/v1/admin/"):
                     if method=="POST": c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
@@ -280,6 +326,12 @@ class Handler(BaseHTTPRequestHandler):
                         require(c.execute("SELECT 1 FROM admin_bootstrap WHERE email=?",(mail,)).fetchone() is None,403)
                         c.execute("DELETE FROM invites WHERE email=?",(mail,))
                         result={"ok":True}
+                    elif path=="/v1/admin/recovery" and method=="POST":
+                        member=integer(data.get("id"),1)
+                        require(allow("recovery-issue:"+str(uid),10,3600),429,"Aguarde antes de gerar outro código")
+                        require(not is_admin(c,member),403,"Recuperação do administrador exige o operador")
+                        require(c.execute("SELECT 1 FROM accounts WHERE id=? AND id NOT IN (SELECT uid FROM disabled_accounts)",(member,)).fetchone() is not None,404)
+                        result={"code":recovery_code(c,member),"expires":now()+3600}
                     elif path=="/v1/admin/member" and method=="POST":
                         member=integer(data.get("id"),1)
                         disabled=data.get("disabled")
@@ -289,6 +341,7 @@ class Handler(BaseHTTPRequestHandler):
                         if disabled:
                             c.execute("INSERT OR IGNORE INTO disabled_accounts VALUES(?)",(member,))
                             c.execute("DELETE FROM sessions WHERE uid=?",(member,))
+                            c.execute("DELETE FROM recovery_codes WHERE uid=?",(member,))
                         else: c.execute("DELETE FROM disabled_accounts WHERE uid=?",(member,))
                         result={"ok":True}
                     else: raise Problem(404,"Rota não encontrada")
@@ -323,6 +376,11 @@ class Handler(BaseHTTPRequestHandler):
                         WHERE a.mid=? AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts WHERE mid=m.id AND uid=?))""",(mid,uid,uid)).fetchone()
                     require(row is not None,404,"Mídia indisponível")
                     result={"kind":row["kind"],"data":base64.b64encode(row["content"]).decode("ascii")}
+                elif path=="/v1/search" and method=="POST":
+                    target=integer(data.get("target"))
+                    query=data.get("query")
+                    require(target!=uid and isinstance(query,str) and 1<=len(query.strip())<=120)
+                    result={"messages":message_rows(c,uid,target,query.strip())}
                 elif path=="/v1/history" and method=="POST":
                     target=integer(data.get("target"))
                     require(target!=uid)
@@ -405,15 +463,28 @@ class Server(ThreadingHTTPServer):
     def process_request_thread(self,request,address):
         try: super().process_request_thread(request,address)
         finally: self.slots.release()
+def backup_loop(directory):
+    from backup import verified_backup
+    while True:
+        try:
+            verified_backup(DB,directory)
+            print("FamilyChat: backup verificado por restauração",flush=True)
+            time.sleep(86400)
+        except Exception:
+            print("FamilyChat: falha na rotina de backup; tentar novamente em uma hora",flush=True)
+            time.sleep(3600)
+
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("action",choices=["serve","invite","invite-admin","promote-admin","revoke","init"])
+    parser.add_argument("action",choices=["serve","invite","invite-admin","promote-admin","revoke","init","recovery","backup"])
     parser.add_argument("email",nargs="?")
+    parser.add_argument("--backup-dir",type=Path,default=DB.parent/"backups")
     parser.add_argument("--port",type=int,default=7861)
     parser.add_argument("--host",default="127.0.0.1",choices=["127.0.0.1","0.0.0.0"])
     args=parser.parse_args()
     init()
     if args.action=="serve":
+        threading.Thread(target=backup_loop,args=(args.backup_dir,),daemon=True).start()
         Server((args.host,args.port),Handler).serve_forever()
     elif args.action in ("invite","invite-admin"):
         mail=email(args.email)
@@ -431,9 +502,21 @@ def main():
             row=c.execute("SELECT id FROM accounts WHERE email=? AND id NOT IN (SELECT uid FROM disabled_accounts)",(mail,)).fetchone()
             if not row or c.execute("SELECT 1 FROM administrators").fetchone() or c.execute("SELECT 1 FROM admin_bootstrap").fetchone(): parser.error("Conta inexistente ou administrador já configurado")
             c.execute("INSERT INTO administrators VALUES(?)",(row["id"],))
+    elif args.action=="backup":
+        from backup import verified_backup
+        print(verified_backup(DB,args.backup_dir))
+    elif args.action=="recovery":
+        mail=email(args.email)
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row=c.execute("SELECT id FROM accounts WHERE email=? AND id NOT IN (SELECT uid FROM disabled_accounts)",(mail,)).fetchone()
+            if not row: parser.error("Conta inexistente ou bloqueada")
+            code=recovery_code(c,row["id"])
+        print(code)
     elif args.action=="revoke":
         mail=email(args.email)
         with db() as c:
             c.execute("DELETE FROM sessions WHERE uid IN (SELECT id FROM accounts WHERE email=?)",(mail,))
             c.execute("DELETE FROM invites WHERE email=?",(mail,))
+            c.execute("DELETE FROM recovery_codes WHERE uid IN (SELECT id FROM accounts WHERE email=?)",(mail,))
 if __name__=="__main__": main()
