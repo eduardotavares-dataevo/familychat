@@ -59,8 +59,18 @@ final class Outbox {
             JSONObject entry=read(f),payload=entry.getJSONObject("payload");
             if(target>=0&&payload.getLong("target")!=target)continue;
             String kind=payload.optString("media_kind","");
+            String display;
+            if(kind.equals("image")){
+                String raw=payload.has("caption")?payload.optString("caption",""):payload.optString("body","");
+                String cap=ChatPresentation.imageCaption(raw);
+                display=cap.isEmpty()?"📷 Imagem":"📷 "+cap;
+            }else if(kind.equals("audio")){
+                display="🎤 Mensagem de voz";
+            }else{
+                display=payload.optString("body");
+            }
             result.put(Api.obj("client_id",payload.getString("client_id"),"target",payload.getLong("target"),
-                "body",kind.equals("image")?"📷 Imagem":kind.equals("audio")?"🎤 Mensagem de voz":payload.optString("body"),
+                "body",display,
                 "failed",entry.optBoolean("failed"),"error",entry.optString("error"),"created",entry.optLong("created")));
         }
         return result;

@@ -22,8 +22,8 @@ from urllib.parse import urlsplit, parse_qs
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "1.0.6"
-VERSION_CODE = 106
+VERSION = "1.1.0"
+VERSION_CODE = 110
 WEB = Path(__file__).resolve().parent / "web"
 WEB_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
              "/app/": ("app.html", "text/html; charset=utf-8"),
@@ -223,7 +223,12 @@ def message_rows(c,uid,target,query=None,anchor=None,newer=False):
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND seen>0) AS seen,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND replied>0) AS replied,
       COALESCE(r.replied,0) AS my_replied,
-      (SELECT substr(p.body,1,160) FROM messages p WHERE p.id=m.reply AND
+      (SELECT CASE
+          WHEN EXISTS(SELECT 1 FROM attachments pa WHERE pa.mid=p.id AND pa.kind='image') AND p.body!='📷 Imagem'
+          THEN '📷 ' || substr(p.body,1,158)
+          ELSE substr(p.body,1,160)
+        END
+        FROM messages p WHERE p.id=m.reply AND
         (p.sender=? OR EXISTS(SELECT 1 FROM receipts pr WHERE pr.mid=p.id AND pr.uid=?))) AS reply_preview
       FROM messages m JOIN accounts a ON a.id=m.sender LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
       WHERE {where} ORDER BY m.id {order} LIMIT {limit}""",(uid,uid,uid,*args)).fetchall()
@@ -238,7 +243,8 @@ def conversations(c,uid):
         else:
             where="((m.sender=? AND m.target=?) OR (m.sender=? AND m.target=?))"
             args=(uid,target,target,uid)
-        row=c.execute(f"""SELECT m.id,m.body,m.created,m.sender,a.name AS sender_name
+        row=c.execute(f"""SELECT m.id,m.body,m.created,m.sender,a.name AS sender_name,
+            (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind
             FROM messages m JOIN accounts a ON a.id=m.sender
             LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
             WHERE {where} ORDER BY m.id DESC LIMIT 1""",(uid,*args)).fetchone()
@@ -564,7 +570,21 @@ class Handler(BaseHTTPRequestHandler):
                         except (ValueError,binascii.Error): raise Problem(400,"Mídia inválida")
                         require(0<len(attachment)<=1048576,413,"Mídia excede 1 MB")
                         require((kind=="image" and attachment.startswith(b"\xff\xd8\xff") and attachment.endswith(b"\xff\xd9")) or (kind=="audio" and len(attachment)>12 and attachment[4:8]==b"ftyp"),400,"Formato de mídia inválido")
-                        body="📷 Imagem" if kind=="image" else "🎤 Mensagem de voz"
+                        if kind=="image":
+                            if "caption" in data:
+                                caption=data["caption"]
+                                require(isinstance(caption,str) and len(caption.strip())<=4000,400,"Legenda inválida")
+                                body=caption.strip() or "📷 Imagem"
+                            else:
+                                if body is None or (isinstance(body,str) and body.strip() in ("","mídia","📷 Imagem")):
+                                    body="📷 Imagem"
+                                else:
+                                    require(isinstance(body,str) and len(body.strip())<=4000,400,"Legenda inválida")
+                                    body=body.strip()
+                        else:
+                            if "caption" in data and data["caption"] is not None:
+                                require(isinstance(data["caption"],str) and not data["caption"].strip(),400,"Áudio não aceita legenda")
+                            body="🎤 Mensagem de voz"
                     require(target!=uid and isinstance(body,str) and 1<=len(body.strip())<=4000 and type(important) is bool and isinstance(client,str) and 8<=len(client)<=64)
                     if reply is not None: integer(reply,1)
                     c.execute("BEGIN IMMEDIATE")

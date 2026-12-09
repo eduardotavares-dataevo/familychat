@@ -7,9 +7,9 @@ android {
         applicationId 'br.com.dataevo.familychat'
         minSdk 26
         targetSdk 36
-        versionCode 106
-        versionName '1.0.6'
-        resValue 'string', 'familychat_release_date', '08/12/2026'
+        versionCode 110
+        versionName '1.1.0'
+        resValue 'string', 'familychat_release_date', '09/12/2026'
     }
     buildTypes { release { minifyEnabled false } }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }

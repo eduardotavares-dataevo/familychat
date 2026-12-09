@@ -2,6 +2,17 @@
 
 Este histórico resume as melhorias e correções de cada versão publicada. Os detalhes técnicos de testes e implantação estão em [docs/OPERACAO.md](docs/OPERACAO.md).
 
+## [1.1.0] - 2026-12-09
+
+- **Novidades (Mídia e fluidez — Android e PWA):**
+  - Fotos agora aceitam legenda opcional na prévia de envio, com busca por legenda, prévia formatada na lista de conversas e citações, visualizador em tela cheia com zoom (pinça, duplo toque e botões no Android; níveis de zoom e duplo toque no PWA) e opção para salvar a imagem no aparelho sem novas permissões no Android.
+  - Player de áudio evoluído em ambas as plataformas com Play/Pause, barra de progresso arrastável, tempo decorrido/total e velocidade `1x`, `1.5x` e `2x`, preservado durante a atualização periódica de 4 segundos; adicionado cronômetro ao vivo na gravação de voz do PWA.
+  - Mantida retrocompatibilidade completa com clientes 1.0.6 e sem alterações no esquema SQLite.
+- **Correções:**
+  - Corrigida a renderização periódica do PWA com reconciliação incremental e cache limitado de mídias por conta, evitando que fotos pisquem ou áudios sejam interrompidos no ciclo de atualização de 4 segundos, com limpeza completa ao trocar de conversa ou encerrar sessão.
+- **Validação:** 18 testes Python, 6 cenários simulados de Service Worker (`familychat-shell-110`), 62 verificações Java, sintaxe JavaScript, validação ponta a ponta do PWA em Chromium com banco isolado sob CSP estrita, compilação e lint de release (0 erros); APK assinado com o certificado original, backup pré-publicação verificado e todos os arquivos publicados conferidos byte a byte via HTTPS.
+- **Limitações e pendências:** validação física em iPhone/Safari e Android (gestos de zoom, salvar na galeria/Fotos, gravação M4A, Web Push, emblema e cartão central) pendente; criptografia ponta a ponta ainda não implementada.
+
 ## [1.0.6] - 2026-12-08
 
 - Contador de mensagens não lidas no ícone do PWA, atualizado em segundo plano durante o Web Push e sincronizado com a API durante o uso.

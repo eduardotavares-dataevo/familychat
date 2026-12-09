@@ -60,3 +60,7 @@ test('browsers without Badging API still show the system notification',async()=>
   assert.equal(w.notifications.length,1);
   assert.deepEqual(w.messages,['familychat-push']);
 });
+
+test('service worker uses shell cache version 110',()=>{
+  assert.match(source,/const CACHE='familychat-shell-110';/);
+});

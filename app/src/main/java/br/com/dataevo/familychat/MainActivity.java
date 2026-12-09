@@ -12,6 +12,7 @@ import android.media.MediaRecorder;
 import android.media.MediaPlayer;
 import android.content.res.ColorStateList;
 import android.os.*;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.net.Uri;
 import android.text.InputType;
@@ -53,13 +54,29 @@ public class MainActivity extends Activity {
     MediaRecorder recorder; MediaPlayer player; File recording,playing;
     AlertDialog recordingDialog,voicePreview;
     long playbackGeneration=0;
+    long playingMid=0,loadingAudioMid=0;
+    boolean playerPrepared=false,playerPaused=false,userSeekingAudio=false,deferredAudioRender=false;
+    int playerDurationMs=0,audioSpeedIndex=0;
+    static final class AudioRowViews { Button play,speed; SeekBar seek; TextView time; }
+    final java.util.HashMap<Long,AudioRowViews> audioRowViews=new java.util.HashMap<>();
+    final java.util.HashMap<Long,Integer> audioDurationsMs=new java.util.HashMap<>();
+    final Runnable audioProgressTick=new Runnable(){
+        public void run(){
+            if(player!=null&&playerPrepared&&!playerPaused&&playingMid>0){
+                syncAudioRow(playingMid);
+                main.postDelayed(this,250);
+            }
+        }
+    };
     long mediaTarget,mediaReply;
     boolean mediaImportant;
-    String mediaSession="";
+    String mediaSession="",mediaDraft="";
     boolean pendingRecord=false;
-    final java.util.Set<AlertDialog> activeDialogs=java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
-    void showTracked(AlertDialog dialog){activeDialogs.add(dialog);dialog.show();}
-    void dismissDialogs(){for(AlertDialog dialog:new java.util.ArrayList<>(activeDialogs))if(dialog.isShowing())dialog.dismiss();activeDialogs.clear();}
+    boolean choosingImage=false,savingImage=false;
+    byte[] pendingSaveBytes=null;
+    final java.util.Set<Dialog> activeDialogs=java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    void showTracked(Dialog dialog){activeDialogs.add(dialog);dialog.show();}
+    void dismissDialogs(){for(Dialog dialog:new java.util.ArrayList<>(activeDialogs))if(dialog.isShowing())dialog.dismiss();activeDialogs.clear();}
     final ExecutorService mediaIo=Executors.newSingleThreadExecutor();
     final ExecutorService queueIo=Executors.newSingleThreadExecutor();
     final android.util.LruCache<String,Bitmap> imageCache=new android.util.LruCache<String,Bitmap>(8*1024*1024){
@@ -98,7 +115,7 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle b){super.onCreate(b);if(Build.VERSION.SDK_INT>=33)getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,this::navigateBack);if(Api.token(this).isEmpty())auth(false);else{people();applyIntent();if(Api.prefs(this).getBoolean("background",false))startConnection();}main.post(refresh);}
     @Override protected void onResume(){super.onResume();visible=true;MessageService.foreground();if(logged){if(Api.token(this).isEmpty())endLocalSession();else{Outbox.kick(this);applyIntent();refreshScreen();if(pendingRecord){pendingRecord=false;beginRecording();}}}}
     @Override protected void onPause(){visible=false;if(recorder!=null)finishRecording(false);if(voicePreview!=null)voicePreview.dismiss();stopAudio();super.onPause();}
-    @Override protected void onStop(){super.onStop();if(logged&&!isChangingConfigurations()&&!choosingImage)MessageService.background();}
+    @Override protected void onStop(){super.onStop();if(logged&&!isChangingConfigurations()&&!choosingImage&&!savingImage)MessageService.background();}
     @Override protected void onDestroy(){main.removeCallbacks(refresh);if(recorder!=null)finishRecording(false);if(voicePreview!=null)voicePreview.dismiss();stopAudio();io.shutdownNow();mediaIo.shutdownNow();queueIo.shutdown();imageCache.evictAll();super.onDestroy();}
     @Override protected void onNewIntent(Intent i){super.onNewIntent(i);setIntent(i);if(logged){applyIntent();refreshScreen();}}
     void navigateBack(){if(busy)return;if(logged&&!listing&&searchBar!=null&&searchBar.getVisibility()==View.VISIBLE)closeSearch();else if(logged&&!listing)people();else if(isTaskRoot())moveTaskToBack(false);else finish();}
@@ -229,7 +246,7 @@ public class MainActivity extends Activity {
         showTracked(dialog);
     }
     void chat(){
-        clearSearchState();historyAnchor=0;jumpToAnchor=false;logged=true;listing=false;lastJson="";loadedTarget=-1;historySnapshot=new JSONArray();page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));top.setBackgroundColor(GREEN);
+        stopAudio();clearSearchState();historyAnchor=0;jumpToAnchor=false;logged=true;listing=false;lastJson="";loadedTarget=-1;historySnapshot=new JSONArray();audioRowViews.clear();page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));top.setBackgroundColor(GREEN);
         Button people=iconButton("‹","Conversas",GREEN);top.addView(people,new LinearLayout.LayoutParams(dp(48),dp(48)));
         View avatar=contactAvatar(target,targetName,20);top.addView(avatar,new LinearLayout.LayoutParams(dp(42),dp(42)));
         LinearLayout names=vertical();names.setPadding(dp(12),0,0,0);status=text("Família",19);status.setTextColor(Color.WHITE);status.setTypeface(null,Typeface.BOLD);names.addView(status);
@@ -397,7 +414,7 @@ public class MainActivity extends Activity {
             LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(14),dp(12),dp(14),dp(12));row.setBackgroundResource(android.R.drawable.list_selector_background);
             View avatar=contactAvatar(id,name,22);row.addView(avatar,new LinearLayout.LayoutParams(dp(52),dp(52)));
             LinearLayout middle=vertical();middle.setPadding(dp(12),0,dp(8),0);TextView title=text(name,17);title.setTypeface(null,Typeface.BOLD);middle.addView(title);
-            String preview=last==null?(id==0?"Grupo da família":"Iniciar conversa"):(last.optLong("sender")==uid?"Você: ":id==0?last.optString("sender_name")+": ":"")+last.optString("body");
+            String preview=last==null?(id==0?"Grupo da família":"Iniciar conversa"):ChatPresentation.conversationPreview(last.optString("media_kind",""),last.optString("body",""),last.optLong("sender")==uid,id==0,last.optString("sender_name",""));
             TextView detail=text(preview,14);detail.setTextColor(MUTED);detail.setSingleLine(true);detail.setEllipsize(android.text.TextUtils.TruncateAt.END);middle.addView(detail);row.addView(middle,new LinearLayout.LayoutParams(0,-2,1));
             LinearLayout right=vertical();right.setGravity(Gravity.END);if(last!=null){long when=last.optLong("created")*1000;String fmt=new SimpleDateFormat("yyyyMMdd",Locale.getDefault()).format(new Date(when)).equals(new SimpleDateFormat("yyyyMMdd",Locale.getDefault()).format(new Date()))?"HH:mm":"dd/MM";TextView time=text(new SimpleDateFormat(fmt,Locale.getDefault()).format(new Date(when)),12);time.setTextColor(unread>0?ACCENT:MUTED);right.addView(time);}
             if(unread>0){TextView count=text(unread>99?"99+":String.valueOf(unread),12);count.setTextColor(BG);count.setGravity(Gravity.CENTER);count.setBackground(rounded(ACCENT,13));count.setPadding(dp(6),0,dp(6),0);LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-2,dp(24));cp.topMargin=dp(5);right.addView(count,cp);}
@@ -510,8 +527,7 @@ public class MainActivity extends Activity {
         recentMessages.setVisibility(View.GONE);
         load();
     }
-    void captureMediaTarget(){mediaTarget=target;mediaReply=reply;mediaImportant=important.isChecked();mediaSession=Api.token(this);}
-    boolean choosingImage=false;
+    void captureMediaTarget(){mediaTarget=target;mediaReply=reply;mediaImportant=important.isChecked();mediaSession=Api.token(this);mediaDraft=input==null?"":input.getText().toString().trim();}
     void pickImage(){
         if(busy)return;captureMediaTarget();
         Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("image/*");i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -519,9 +535,23 @@ public class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
+        if(request==22){
+            savingImage=false;
+            byte[] bytes=pendingSaveBytes;pendingSaveBytes=null;
+            if(result!=RESULT_OK||data==null||data.getData()==null||bytes==null)return;
+            Uri destUri=data.getData();
+            mediaIo.execute(()->{try{
+                try(OutputStream out=getContentResolver().openOutputStream(destUri)){
+                    if(out==null)throw new IOException("Não foi possível salvar a foto");
+                    out.write(bytes);
+                }
+                runOnUiThread(()->Toast.makeText(this,"Foto salva",Toast.LENGTH_SHORT).show());
+            }catch(Exception e){runOnUiThread(()->error(e));}});
+            return;
+        }
         if(request==20)choosingImage=false;
         if(request!=20||result!=RESULT_OK||data==null||data.getData()==null||!logged||listing||target!=mediaTarget||!mediaSession.equals(Api.token(this)))return;
-        Uri uri=data.getData();long dest=mediaTarget,parent=mediaReply;boolean flag=mediaImportant;String session=mediaSession;
+        Uri uri=data.getData();long dest=mediaTarget,parent=mediaReply;boolean flag=mediaImportant;String session=mediaSession,draft=mediaDraft;
         busy=true;attachButton.setEnabled(false);
         mediaIo.execute(()->{try{
             BitmapFactory.Options options=new BitmapFactory.Options();options.inJustDecodeBounds=true;
@@ -537,8 +567,21 @@ public class MainActivity extends Activity {
             byte[] bytes=out.toByteArray();bitmap.recycle();if(bytes.length>1048576)throw new IOException("Imagem muito grande");
             Bitmap preview=BitmapFactory.decodeByteArray(bytes,0,bytes.length);
             runOnUiThread(()->{enableComposer();if(!logged||listing||target!=dest||!session.equals(Api.token(this))){if(preview!=null)preview.recycle();return;}
-                ImageView photo=new ImageView(this);photo.setImageBitmap(preview);photo.setAdjustViewBounds(true);photo.setMaxHeight(dp(320));photo.setContentDescription("Prévia da foto a enviar");
-                AlertDialog confirm=new AlertDialog.Builder(this).setTitle("Enviar imagem?").setView(photo).setNegativeButton("Cancelar",null).setPositiveButton("Enviar",(d,w)->sendMedia("image",bytes,dest,parent,flag,UUID.randomUUID().toString(),session)).create();
+                ScrollView sc=new ScrollView(this);
+                LinearLayout panel=vertical();panel.setPadding(dp(16),dp(10),dp(16),dp(8));sc.addView(panel);
+                ImageView photo=new ImageView(this);photo.setImageBitmap(preview);photo.setAdjustViewBounds(true);photo.setMaxHeight(dp(300));photo.setContentDescription("Prévia da foto a enviar");
+                panel.addView(photo,new LinearLayout.LayoutParams(-1,-2));
+                EditText captionInput=new EditText(this);
+                captionInput.setHint("Adicionar legenda (opcional)");
+                captionInput.setText(draft);
+                captionInput.setSelection(draft.length());
+                captionInput.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+                captionInput.setMaxLines(4);
+                captionInput.setMinHeight(dp(48));
+                captionInput.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4000)});
+                LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-1,-2);cp.topMargin=dp(10);
+                panel.addView(captionInput,cp);
+                AlertDialog confirm=new AlertDialog.Builder(this).setTitle("Enviar foto").setView(sc).setNegativeButton("Cancelar",null).setPositiveButton("Enviar",(d,w)->sendMedia("image",bytes,captionInput.getText().toString().trim(),dest,parent,flag,UUID.randomUUID().toString(),session,draft)).create();
                 confirm.setOnDismissListener(d->{photo.setImageDrawable(null);if(preview!=null)preview.recycle();});showTracked(confirm);});
         }catch(Exception e){runOnUiThread(()->{enableComposer();if(session.equals(Api.token(this)))error(e);});}});
     }
@@ -590,42 +633,264 @@ public class MainActivity extends Activity {
         voicePreview.setOnDismissListener(d->{voicePreview=null;stopAudio();});showTracked(voicePreview);
     }
     void sendMedia(String kind,byte[] bytes,long dest,long parent,boolean flag){
-        sendMedia(kind,bytes,dest,parent,flag,UUID.randomUUID().toString(),Api.token(this));
+        sendMedia(kind,bytes,"",dest,parent,flag,UUID.randomUUID().toString(),Api.token(this),"");
     }
-    void sendMedia(String kind,byte[] bytes,long dest,long parent,boolean flag,String id,String token){
+    void sendMedia(String kind,byte[] bytes,String caption,long dest,long parent,boolean flag,String id,String token,String capturedDraft){
         if(busy||!logged||listing||target!=dest||token.isEmpty()||!token.equals(Api.token(this)))return;busy=true;attachButton.setEnabled(false);micButton.setEnabled(false);sendButton.setEnabled(false);
         long uid=Api.prefs(this).getLong("uid",0);
+        String cleanCaption=caption==null?"":caption.trim();
         queueIo.execute(()->{try{
             if(!token.equals(Api.token(this)))throw new IOException("Sessão alterada");
-            Outbox.enqueue(this,uid,Api.obj("target",dest,"body","mídia","important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent,"media_kind",kind,"media",Base64.encodeToString(bytes,Base64.NO_WRAP)));
-            runOnUiThread(()->{enableComposer();if(!token.equals(Api.token(this)))return;Outbox.kick(this);if(logged&&!listing&&target==dest){important.setChecked(alwaysReply());reply=0;updateTitle();load();}Toast.makeText(this,"Mídia na fila de envio",Toast.LENGTH_SHORT).show();});
-        }catch(Exception e){runOnUiThread(()->{enableComposer();if(logged&&token.equals(Api.token(this)))new AlertDialog.Builder(this).setTitle("Não foi possível enviar").setMessage(e.getMessage()).setNegativeButton("Descartar",null).setPositiveButton("Tentar novamente",(d,w)->sendMedia(kind,bytes,dest,parent,flag,id,token)).show();});}});
+            JSONObject payload;
+            if("image".equals(kind)){
+                payload=Api.obj("target",dest,"body","","caption",cleanCaption,"important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent,"media_kind",kind,"media",Base64.encodeToString(bytes,Base64.NO_WRAP));
+            }else{
+                payload=Api.obj("target",dest,"body","🎤 Mensagem de voz","important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent,"media_kind",kind,"media",Base64.encodeToString(bytes,Base64.NO_WRAP));
+            }
+            Outbox.enqueue(this,uid,payload);
+            runOnUiThread(()->{enableComposer();if(!token.equals(Api.token(this)))return;Outbox.kick(this);if(logged&&!listing&&target==dest){if("image".equals(kind)&&input!=null&&capturedDraft!=null&&!capturedDraft.isEmpty()&&input.getText().toString().trim().equals(capturedDraft))input.setText("");important.setChecked(alwaysReply());reply=0;updateTitle();load();}Toast.makeText(this,"Mídia na fila de envio",Toast.LENGTH_SHORT).show();});
+        }catch(Exception e){runOnUiThread(()->{enableComposer();if(logged&&token.equals(Api.token(this)))new AlertDialog.Builder(this).setTitle("Não foi possível enviar").setMessage(e.getMessage()).setNegativeButton("Descartar",null).setPositiveButton("Tentar novamente",(d,w)->sendMedia(kind,bytes,cleanCaption,dest,parent,flag,id,token,capturedDraft)).show();});}});
     }
     void enableComposer(){busy=false;if(attachButton!=null){attachButton.setEnabled(true);micButton.setEnabled(true);sendButton.setEnabled(true);}}
     byte[] fetchMedia(long id,String session) throws Exception{
         return Base64.decode(Api.callSession(this,"/v1/media",Api.obj("id",id),session).getString("data"),Base64.DEFAULT);
     }
-    void imageBubble(LinearLayout bubble,long id){
+    void imageBubble(LinearLayout bubble,long id,String body){
         String key=Api.prefs(this).getLong("uid",0)+":"+id;Bitmap cached=imageCache.get(key);
-        ImageView image=new ImageView(this);image.setAdjustViewBounds(true);image.setMaxWidth(dp(248));image.setMaxHeight(dp(260));image.setContentDescription("Imagem recebida");
-        if(cached!=null){image.setImageBitmap(cached);bubble.addView(image);image.setOnClickListener(v->showImage(cached));}
+        String cap=ChatPresentation.imageCaption(body);
+        ImageView image=new ImageView(this);image.setAdjustViewBounds(true);image.setMaxWidth(dp(248));image.setMaxHeight(dp(260));image.setContentDescription(cap.isEmpty()?"Imagem recebida":cap);
+        if(cached!=null){image.setImageBitmap(cached);bubble.addView(image);image.setOnClickListener(v->showImage(id,cached,cap));}
         else{
             Button open=button("📷 Ver imagem");bubble.addView(open);
             open.setOnClickListener(v->{if(loadingImages.contains(key))return;loadingImages.add(key);open.setEnabled(false);String token=Api.token(this);long dest=target;
                 mediaIo.execute(()->{try{byte[] bytes=fetchMedia(id,token);BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;BitmapFactory.decodeByteArray(bytes,0,bytes.length,o);if(o.outWidth<=0||o.outHeight<=0)throw new IOException("Imagem inválida");o.inSampleSize=1;while(Math.max(o.outWidth,o.outHeight)/o.inSampleSize>1600)o.inSampleSize*=2;o.inJustDecodeBounds=false;Bitmap bmp=BitmapFactory.decodeByteArray(bytes,0,bytes.length,o);if(bmp==null)throw new IOException("Imagem inválida");
-                    runOnUiThread(()->{loadingImages.remove(key);open.setEnabled(true);if(!logged||listing||!visible||target!=dest||!token.equals(Api.token(this))){bmp.recycle();return;}imageCache.put(key,bmp);lastJson="";load();showImage(bmp);});
+                    runOnUiThread(()->{loadingImages.remove(key);open.setEnabled(true);if(!logged||listing||!visible||target!=dest||!token.equals(Api.token(this))){bmp.recycle();return;}imageCache.put(key,bmp);lastJson="";load();showImage(id,bmp,cap);});
                 }catch(Exception e){runOnUiThread(()->{loadingImages.remove(key);open.setEnabled(true);error(e);});}});});
         }
+        if(!cap.isEmpty()){
+            TextView capView=text(cap,15);capView.setMaxWidth(dp(260));capView.setPadding(0,dp(6),0,0);
+            highlightSearch(capView,cap);
+            bubble.addView(capView);
+        }
     }
-    void showImage(Bitmap bmp){ImageView image=new ImageView(this);image.setContentDescription("Imagem da conversa");image.setAdjustViewBounds(true);image.setImageBitmap(bmp);showTracked(new AlertDialog.Builder(this).setView(image).setPositiveButton("Fechar",null).create());}
-    void playVoice(long id,Button b){
-        stopAudio();long generation=playbackGeneration;long dest=target;b.setEnabled(false);String token=Api.token(this);
+    void showImage(long mid,Bitmap bmp,String caption){
+        Dialog dialog=new Dialog(this,android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        LinearLayout container=vertical();container.setBackgroundColor(0xff070e12);
+        if(dialog.getWindow()!=null&&Build.VERSION.SDK_INT>=30){
+            dialog.getWindow().setDecorFitsSystemWindows(false);
+            container.setOnApplyWindowInsetsListener((v,insets)->{
+                android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left,bars.top,bars.right,bars.bottom);
+                return insets;
+            });
+        }
+        LinearLayout bar=new LinearLayout(this);bar.setGravity(Gravity.CENTER_VERTICAL);bar.setBackgroundColor(0xee101b20);bar.setPadding(dp(8),dp(6),dp(8),dp(6));
+        Button zoomOut=iconButton("−","Diminuir zoom",SURFACE);
+        TextView zoomLabel=text("1x",14);zoomLabel.setGravity(Gravity.CENTER);zoomLabel.setPadding(dp(8),0,dp(8),0);zoomLabel.setTypeface(null,Typeface.BOLD);
+        Button zoomIn=iconButton("+","Aumentar zoom",SURFACE);
+        Button save=button("Salvar");save.setContentDescription("Salvar foto na galeria");save.setMinimumHeight(dp(48));save.setMinHeight(dp(48));save.setBackground(rounded(ACTION,12));save.setTextColor(Color.WHITE);
+        Button close=iconButton("×","Fechar foto",SURFACE);
+        bar.addView(zoomOut,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        bar.addView(zoomLabel,new LinearLayout.LayoutParams(-2,dp(48)));
+        bar.addView(zoomIn,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        View spacer=new View(this);bar.addView(spacer,new LinearLayout.LayoutParams(0,dp(1),1));
+        LinearLayout.LayoutParams saveLp=new LinearLayout.LayoutParams(-2,dp(48));saveLp.rightMargin=dp(8);bar.addView(save,saveLp);
+        bar.addView(close,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        container.addView(bar,new LinearLayout.LayoutParams(-1,-2));
+        ZoomImageView zoomView=new ZoomImageView(this);
+        zoomView.setContentDescription(caption!=null&&!caption.isEmpty()?caption:"Imagem da conversa");
+        zoomView.setOnZoomChanged(()->zoomLabel.setText(zoomView.currentZoomLabel()));
+        zoomView.setImageBitmap(bmp);
+        container.addView(zoomView,new LinearLayout.LayoutParams(-1,0,1));
+        if(caption!=null&&!caption.isEmpty()){
+            ScrollView capScroll=new ScrollView(this);capScroll.setBackgroundColor(0xee101b20);
+            TextView capView=text(caption,15);capView.setPadding(dp(16),dp(12),dp(16),dp(12));capScroll.addView(capView);
+            container.addView(capScroll,new LinearLayout.LayoutParams(-1,-2));
+        }
+        zoomOut.setOnClickListener(v->zoomView.zoomOut());
+        zoomIn.setOnClickListener(v->zoomView.zoomIn());
+        save.setOnClickListener(v->saveImageToGallery(mid,bmp));
+        close.setOnClickListener(v->dialog.dismiss());
+        dialog.setContentView(container);
+        showTracked(dialog);
+    }
+    void saveImageToGallery(long mid,Bitmap bmp){
+        if(bmp==null||bmp.isRecycled()){Toast.makeText(this,"Imagem indisponível",Toast.LENGTH_SHORT).show();return;}
+        String filename="FamilyChat_"+mid+".jpg";
+        mediaIo.execute(()->{try{
+            ByteArrayOutputStream out=new ByteArrayOutputStream();
+            if(!bmp.compress(Bitmap.CompressFormat.JPEG,95,out))throw new IOException("Falha ao preparar foto");
+            byte[] bytes=out.toByteArray();
+            if(Build.VERSION.SDK_INT>=29){
+                ContentValues values=new ContentValues();
+                values.put(MediaStore.Images.Media.DISPLAY_NAME,filename);
+                values.put(MediaStore.Images.Media.MIME_TYPE,"image/jpeg");
+                values.put(MediaStore.Images.Media.RELATIVE_PATH,Environment.DIRECTORY_PICTURES+"/FamilyChat");
+                values.put(MediaStore.Images.Media.IS_PENDING,1);
+                Uri uri=getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values);
+                if(uri==null)throw new IOException("Não foi possível criar arquivo na galeria");
+                try{
+                    try(OutputStream os=getContentResolver().openOutputStream(uri)){
+                        if(os==null)throw new IOException("Não foi possível gravar na galeria");
+                        os.write(bytes);
+                    }
+                    values.clear();
+                    values.put(MediaStore.Images.Media.IS_PENDING,0);
+                    getContentResolver().update(uri,values,null,null);
+                }catch(Exception ex){
+                    getContentResolver().delete(uri,null,null);
+                    throw ex;
+                }
+                runOnUiThread(()->Toast.makeText(this,"Foto salva na galeria",Toast.LENGTH_SHORT).show());
+            }else{
+                runOnUiThread(()->{
+                    if(isFinishing())return;
+                    pendingSaveBytes=bytes;savingImage=true;
+                    Intent intent=new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("image/jpeg");
+                    intent.putExtra(Intent.EXTRA_TITLE,filename);
+                    try{startActivityForResult(intent,22);}catch(ActivityNotFoundException ex){savingImage=false;pendingSaveBytes=null;error(ex);}
+                });
+            }
+        }catch(Exception e){runOnUiThread(()->error(e));}});
+    }
+    void audioBubble(LinearLayout bubble,long mid){
+        LinearLayout voice=new LinearLayout(this);voice.setGravity(Gravity.CENTER_VERTICAL);voice.setMinimumWidth(dp(240));
+        Button play=iconButton("▶","Reproduzir áudio",ACTION);
+        LinearLayout center=vertical();center.setPadding(dp(8),0,dp(8),0);
+        SeekBar seek=new SeekBar(this);
+        seek.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        seek.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        seek.setContentDescription("Posição do áudio");
+        seek.setMax(1000);
+        TextView time=text("Mensagem de voz",11);time.setTextColor(MUTED);
+        center.addView(seek,new LinearLayout.LayoutParams(-1,dp(48)));
+        center.addView(time,new LinearLayout.LayoutParams(-1,-2));
+        Button speed=button(ChatPresentation.speedLabel(audioSpeedIndex));
+        speed.setContentDescription("Velocidade de reprodução");
+        speed.setTextSize(12);speed.setTextColor(INK);speed.setMinWidth(dp(48));speed.setMinimumWidth(dp(48));speed.setMinHeight(dp(48));speed.setMinimumHeight(dp(48));speed.setPadding(dp(6),0,dp(6),0);speed.setBackground(rounded(0xff293a40,10));
+        voice.addView(play,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        voice.addView(center,new LinearLayout.LayoutParams(0,-2,1));
+        voice.addView(speed,new LinearLayout.LayoutParams(-2,dp(48)));
+        bubble.addView(voice,new LinearLayout.LayoutParams(-1,-2));
+        AudioRowViews row=new AudioRowViews();row.play=play;row.seek=seek;row.time=time;row.speed=speed;
+        audioRowViews.put(mid,row);
+        play.setOnClickListener(v->toggleAudio(mid));
+        speed.setOnClickListener(v->cycleAudioSpeed());
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            @Override public void onProgressChanged(SeekBar s,int progress,boolean fromUser){
+                if(!fromUser||playingMid!=mid||!playerPrepared||playerDurationMs<=0)return;
+                row.time.setText(ChatPresentation.formatDuration(progress)+" / "+ChatPresentation.formatDuration(playerDurationMs));
+            }
+            @Override public void onStartTrackingTouch(SeekBar s){
+                if(playingMid==mid&&playerPrepared)userSeekingAudio=true;
+            }
+            @Override public void onStopTrackingTouch(SeekBar s){
+                if(playingMid==mid&&player!=null&&playerPrepared){
+                    try{player.seekTo(Math.max(0,Math.min(playerDurationMs,s.getProgress())));}catch(Exception ignored){}
+                }
+                userSeekingAudio=false;
+                syncAudioRow(mid);
+                if(deferredAudioRender){deferredAudioRender=false;lastJson="";load();}
+            }
+        });
+        syncAudioRow(mid);
+    }
+    void syncAudioRow(long mid){
+        AudioRowViews row=audioRowViews.get(mid);if(row==null)return;
+        boolean active=playingMid==mid;
+        boolean loading=loadingAudioMid==mid;
+        row.speed.setText(ChatPresentation.speedLabel(audioSpeedIndex));
+        Integer cachedDur=audioDurationsMs.get(mid);
+        if(loading){
+            row.play.setText("…");row.play.setContentDescription("Carregando áudio");
+            row.seek.setEnabled(false);row.seek.setProgress(0);
+            row.time.setText("Carregando áudio…");
+        }else if(active&&player!=null&&playerPrepared){
+            boolean playingNow=!playerPaused;
+            row.play.setText(playingNow?"⏸":"▶");
+            row.play.setContentDescription(playingNow?"Pausar áudio":"Reproduzir áudio");
+            int dur=playerDurationMs>0?playerDurationMs:(cachedDur!=null?cachedDur:0);
+            int pos=0;try{pos=Math.max(0,player.getCurrentPosition());}catch(Exception ignored){}
+            row.seek.setEnabled(dur>0);
+            if(dur>0&&!userSeekingAudio){row.seek.setMax(dur);row.seek.setProgress(Math.min(dur,pos));}
+            row.time.setText(dur>0?ChatPresentation.formatDuration(pos)+" / "+ChatPresentation.formatDuration(dur):"Mensagem de voz");
+        }else{
+            row.play.setText("▶");row.play.setContentDescription("Reproduzir áudio");
+            row.seek.setEnabled(false);row.seek.setMax(cachedDur!=null&&cachedDur>0?cachedDur:1000);row.seek.setProgress(0);
+            row.time.setText(cachedDur!=null&&cachedDur>0?"00:00 / "+ChatPresentation.formatDuration(cachedDur):"Mensagem de voz");
+        }
+    }
+    void syncAllAudioSpeeds(){
+        String label=ChatPresentation.speedLabel(audioSpeedIndex);
+        for(AudioRowViews row:audioRowViews.values())if(row.speed!=null)row.speed.setText(label);
+    }
+    void applyPlaybackSpeed(){
+        if(player==null||!playerPrepared)return;
+        try{
+            if(player.isPlaying())player.setPlaybackParams(player.getPlaybackParams().setSpeed(ChatPresentation.speedValue(audioSpeedIndex)));
+        }catch(Exception ignored){}
+    }
+    void cycleAudioSpeed(){
+        audioSpeedIndex=ChatPresentation.nextSpeedIndex(audioSpeedIndex);
+        applyPlaybackSpeed();
+        syncAllAudioSpeeds();
+    }
+    void toggleAudio(long id){
+        if(loadingAudioMid==id)return;
+        if(playingMid==id&&player!=null&&playerPrepared){
+            try{
+                if(playerPaused){
+                    player.start();playerPaused=false;applyPlaybackSpeed();
+                    main.removeCallbacks(audioProgressTick);main.post(audioProgressTick);
+                }else{
+                    player.pause();playerPaused=true;main.removeCallbacks(audioProgressTick);
+                }
+            }catch(Exception e){stopAudio();error(e);}
+            syncAudioRow(id);
+            return;
+        }
+        stopAudio();
+        long generation=playbackGeneration;long dest=target;String token=Api.token(this);
+        loadingAudioMid=id;syncAudioRow(id);
         mediaIo.execute(()->{File file=null;try{
             byte[] bytes=fetchMedia(id,token);file=File.createTempFile("play-",".m4a",getCacheDir());try(FileOutputStream out=new FileOutputStream(file)){out.write(bytes);}File ready=file;
-            runOnUiThread(()->{b.setEnabled(true);if(!logged||!visible||listing||target!=dest||generation!=playbackGeneration||!token.equals(Api.token(this))){ready.delete();return;}try{stopAudio();playing=ready;player=new MediaPlayer();player.setDataSource(ready.getAbsolutePath());player.setOnCompletionListener(p->stopAudio());player.setOnErrorListener((p,w,e)->{stopAudio();return true;});player.setOnPreparedListener(p->{if(p==player)p.start();});player.prepareAsync();}catch(Exception e){stopAudio();error(e);}});
-        }catch(Exception e){if(file!=null)file.delete();runOnUiThread(()->{b.setEnabled(true);error(e);});}});
+            runOnUiThread(()->{
+                if(!logged||!visible||listing||target!=dest||generation!=playbackGeneration||!token.equals(Api.token(this))){
+                    ready.delete();if(loadingAudioMid==id){loadingAudioMid=0;syncAudioRow(id);}return;
+                }
+                try{
+                    loadingAudioMid=0;playing=ready;playingMid=id;playerPrepared=false;playerPaused=false;playerDurationMs=0;
+                    player=new MediaPlayer();
+                    player.setDataSource(ready.getAbsolutePath());
+                    player.setOnCompletionListener(p->{if(p==player)stopAudio();});
+                    player.setOnErrorListener((p,w,e)->{if(p==player){stopAudio();Toast.makeText(this,"Não foi possível reproduzir o áudio",Toast.LENGTH_SHORT).show();}return true;});
+                    player.setOnPreparedListener(p->{
+                        if(p!=player)return;
+                        playerPrepared=true;playerPaused=false;
+                        playerDurationMs=Math.max(0,p.getDuration());
+                        if(playerDurationMs>0)audioDurationsMs.put(id,playerDurationMs);
+                        p.start();applyPlaybackSpeed();
+                        syncAudioRow(id);
+                        main.removeCallbacks(audioProgressTick);main.post(audioProgressTick);
+                    });
+                    player.prepareAsync();
+                    syncAudioRow(id);
+                }catch(Exception e){stopAudio();error(e);}
+            });
+        }catch(Exception e){if(file!=null)file.delete();runOnUiThread(()->{if(loadingAudioMid==id){loadingAudioMid=0;syncAudioRow(id);}error(e);});}});
     }
-    void stopAudio(){playbackGeneration++;if(player!=null){player.release();player=null;}if(playing!=null){playing.delete();playing=null;}}
+    void stopAudio(){
+        playbackGeneration++;
+        main.removeCallbacks(audioProgressTick);
+        long prevPlaying=playingMid,prevLoading=loadingAudioMid;
+        playingMid=0;loadingAudioMid=0;playerPrepared=false;playerPaused=false;playerDurationMs=0;userSeekingAudio=false;
+        if(player!=null){try{player.release();}catch(Exception ignored){}player=null;}
+        if(playing!=null){playing.delete();playing=null;}
+        if(prevPlaying>0)syncAudioRow(prevPlaying);
+        if(prevLoading>0&&prevLoading!=prevPlaying)syncAudioRow(prevLoading);
+    }
     void send(Button b){if(busy)return;String body=input.getText().toString().trim();if(body.isEmpty())return;if(body.length()>4000){Toast.makeText(this,"Limite de 4000 caracteres",Toast.LENGTH_SHORT).show();return;}boolean flag=important.isChecked();long dest=target,parent=reply,uid=Api.prefs(this).getLong("uid",0);String id=UUID.randomUUID().toString(),session=Api.token(this);busy=true;b.setEnabled(false);
         queueIo.execute(()->{try{if(!session.equals(Api.token(this)))throw new IOException("Sessão alterada");Outbox.enqueue(this,uid,Api.obj("target",dest,"body",body,"important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent));runOnUiThread(()->{busy=false;b.setEnabled(true);if(!session.equals(Api.token(this)))return;Outbox.kick(this);if(logged&&!listing&&target==dest){if(input.getText().toString().trim().equals(body))input.setText("");important.setChecked(alwaysReply());reply=0;updateTitle();load();}Toast.makeText(this,"Mensagem na fila de envio",Toast.LENGTH_SHORT).show();});}
         catch(Exception e){runOnUiThread(()->{busy=false;b.setEnabled(true);error(e);});}});}
@@ -643,7 +908,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(()->{fetching=false;if(!logged||listing||!session.equals(Api.token(this)))return;if(scroll!=current||target!=dest||historyAnchor!=anchor){load();return;}if(anchor==0)historySnapshot=a;render(a,dest,pending,true);});}
             catch(Exception e){runOnUiThread(()->{fetching=false;if(!logged||listing||!session.equals(Api.token(this)))return;if(scroll!=current||target!=dest||historyAnchor!=anchor){load();return;}if(e instanceof Api.Failure&&((Api.Failure)e).status==401){endLocalSession();}else if(anchor!=0){if(jumpToAnchor){error(e);returnToRecent();}}else render(loadedTarget==dest?historySnapshot:new JSONArray(),dest,pending,false);});}});
     }
-    void render(JSONArray a,long dest,JSONArray pending,boolean connected){String raw=a.toString()+pending.toString()+connected;status.setText(targetName+(connected?"":" • sem conexão"));if(raw.equals(lastJson)&&loadedTarget==dest&&!jumpToAnchor)return;boolean atBottom=historyAnchor==0&&(loadedTarget!=dest||messages.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80));int oldY=scroll.getScrollY();lastJson=raw;loadedTarget=dest;messages.removeAllViews();JSONArray read=new JSONArray();long uid=Api.prefs(this).getLong("uid",0);java.util.Set<String> confirmed=new java.util.HashSet<>();String lastDay="";View selected=null;
+    void render(JSONArray a,long dest,JSONArray pending,boolean connected){String raw=a.toString()+pending.toString()+connected;status.setText(targetName+(connected?"":" • sem conexão"));if(raw.equals(lastJson)&&loadedTarget==dest&&!jumpToAnchor)return;if(userSeekingAudio){deferredAudioRender=true;return;}boolean atBottom=historyAnchor==0&&(loadedTarget!=dest||messages.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80));int oldY=scroll.getScrollY();lastJson=raw;loadedTarget=dest;audioRowViews.clear();messages.removeAllViews();JSONArray read=new JSONArray();long uid=Api.prefs(this).getLong("uid",0);java.util.Set<String> confirmed=new java.util.HashSet<>();String lastDay="";View selected=null;
         for(int i=0;i<a.length();i++){JSONObject m=a.optJSONObject(i);if(m==null)continue;boolean own=m.optLong("sender")==uid;long mid=m.optLong("id");if(own)confirmed.add(m.optString("client_id"));
             String day=new SimpleDateFormat("dd/MM/yyyy",Locale.getDefault()).format(new Date(m.optLong("created")*1000));if(!day.equals(lastDay)){TextView date=text(day,12);date.setGravity(Gravity.CENTER);date.setTextColor(MUTED);date.setPadding(0,dp(8),0,dp(8));messages.addView(date);lastDay=day;}
             LinearLayout bubble=vertical();bubble.setPadding(dp(12),dp(8),dp(12),dp(8));android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();bg.setColor(own?0xff16483e:SURFACE);bg.setCornerRadius(dp(12));bubble.setBackground(bg);
@@ -653,8 +918,8 @@ public class MainActivity extends Activity {
             if(!m.isNull("reply_preview")&&m.has("reply_preview")){TextView quote=text("↳ "+m.optString("reply_preview"),12);quote.setTextColor(MUTED);quote.setMaxWidth(dp(260));quote.setMaxLines(2);quote.setEllipsize(android.text.TextUtils.TruncateAt.END);quote.setPadding(dp(6),dp(4),dp(6),dp(4));quote.setBackground(rounded(0xff25433f,6));bubble.addView(quote);}
             if(m.optInt("important")!=0){TextView flag=text("! Resposta solicitada",11);flag.setTextColor(0xffffcc80);bubble.addView(flag);}
             String kind=m.optString("media_kind","");
-            if(kind.equals("image"))imageBubble(bubble,mid);
-            else if(kind.equals("audio")){LinearLayout voice=new LinearLayout(this);voice.setGravity(Gravity.CENTER_VERTICAL);Button play=iconButton("▶","Reproduzir áudio",ACCENT);voice.addView(play,new LinearLayout.LayoutParams(dp(48),dp(48)));TextView wave=text("Mensagem de voz",14);wave.setPadding(dp(10),0,dp(8),0);wave.setTextColor(ACCENT);voice.addView(wave);Button stop=iconButton("■","Parar áudio",ACCENT);voice.addView(stop,new LinearLayout.LayoutParams(dp(48),dp(48)));bubble.addView(voice);play.setOnClickListener(v->playVoice(mid,play));stop.setOnClickListener(v->stopAudio());}
+            if(kind.equals("image"))imageBubble(bubble,mid,m.optString("body",""));
+            else if(kind.equals("audio"))audioBubble(bubble,mid);
             else{TextView body=text(m.optString("body"),16);body.setMaxWidth(dp(280));highlightSearch(body,m.optString("body"));bubble.addView(body);}
             String time=new SimpleDateFormat("HH:mm",Locale.getDefault()).format(new Date(m.optLong("created")*1000));
             int recipients=m.optInt("recipients"),answered=m.optInt("replied");

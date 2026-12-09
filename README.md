@@ -8,7 +8,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8 ou superior">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-1.0.6-087b66" alt="Versão 1.0.6">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-1.1.0-087b66" alt="Versão 1.1.0">
   <img src="https://img.shields.io/badge/tema-dark-17272d" alt="Tema escuro">
   <img src="https://img.shields.io/badge/acesso-por%20convite-7626c9" alt="Acesso por convite">
 </p>
@@ -46,7 +46,7 @@ O acesso é restrito a contas cadastradas por convite. O aplicativo é nativo pa
 | --- | --- |
 | Grupo Família | Conversar com os integrantes da família em um único lugar. |
 | Conversas individuais | Enviar mensagens diretamente a outro integrante. |
-| Texto, imagens e áudio | Digitar, anexar fotos ou gravar mensagens de voz. |
+| Texto, imagens e áudio | Digitar, enviar fotos com legenda opcional, zoom em tela cheia e salvar no aparelho, ou gravar mensagens de voz com controle de velocidade e barra de progresso. |
 | Entrega e leitura | Acompanhar os indicadores de status das mensagens enviadas. |
 | Solicitar resposta | Destacar mensagens que precisam de retorno. |
 | Respostas rápidas | Responder a um pedido diretamente pelo alerta ou pela notificação. |
@@ -54,7 +54,7 @@ O acesso é restrito a contas cadastradas por convite. O aplicativo é nativo pa
 | Envio offline | Guardar texto, imagens e áudio na fila criptografada e tentar enviar ao recuperar a conexão. |
 | Histórico offline | Consultar listas e conversas sincronizadas recentemente, mesmo sem internet. |
 | Busca no chat | Localizar mensagens antigas dentro da conversa, com busca sem distinção entre maiúsculas e minúsculas. |
-| Prévia de mídia | Conferir a foto ou ouvir a gravação antes de enviar. |
+| Prévia de mídia | Conferir a foto (com legenda opcional) ou ouvir a gravação com cronômetro antes de enviar. |
 | Segurança da conta | Alterar a senha, encerrar outras sessões e recuperar o acesso por código temporário. |
 | Atualizações | Consultar a versão disponível em Configurações e abrir o download oficial. |
 | Alertas centrais | Exibir um cartão de solicitação de resposta fora do app, quando autorizado pelo Android. |
@@ -74,7 +74,7 @@ A distribuição é direta, fora da Google Play. Para atualizar, baixe o APK no 
 
 No aplicativo, use **⋮ → Configurações → Verificar atualização do aplicativo**. A instalação continua sendo confirmada pelo Android. O APK é assinado com a mesma chave das versões anteriores.
 
-Versão oficial 1.0.6: [informações de distribuição e SHA-256](https://familychat.dataevo.com.br/v1/version). Instale sobre a versão anterior. O histórico de versões e as verificações realizadas estão em [Operação](docs/OPERACAO.md) e [Estabilidade](docs/ESTABILIDADE.md).
+Versão oficial 1.1.0: [informações de distribuição e SHA-256](https://familychat.dataevo.com.br/v1/version). Instale sobre a versão anterior. O histórico de versões e as verificações realizadas estão em [Operação](docs/OPERACAO.md) e [Estabilidade](docs/ESTABILIDADE.md).
 
 Em **⋮ → Sobre**, consulte a logomarca, o nome, a versão instalada e a data da versão, inclusive sem conexão.
 
@@ -85,7 +85,7 @@ Em **⋮ → Sobre**, consulte a logomarca, o nome, a versão instalada e a data
 3. Se aparecer, ative **Abrir como App da Web** e confirme em **Adicionar**.
 4. Abra o ícone FamilyChat e entre com sua conta ou código de convite.
 
-O PWA usa o mesmo backend, as mesmas contas e conversas do Android. O PWA reproduz o tema escuro, menu de três pontos, bolhas, busca com destaque e navegação entre resultados, solicitações de resposta, cartão central com respostas rápidas e até dois lembretes, configurações e gerenciamento familiar. Também permite gravar áudio M4A em navegadores compatíveis e guardar novos envios offline em uma fila criptografada no IndexedDB, por conta, enquanto o aplicativo estiver aberto ou for reaberto e autenticado. A fila não substitui um histórico completo offline após reiniciar.
+O PWA usa o mesmo backend, as mesmas contas e conversas do Android. O PWA reproduz o tema escuro, menu de três pontos, bolhas, fotos com legenda, zoom e opção de salvar, player de áudio com barra de progresso e velocidade (`1x`, `1.5x`, `2x`), busca com destaque e navegação entre resultados, solicitações de resposta, cartão central com respostas rápidas e até dois lembretes, configurações e gerenciamento familiar. Também permite gravar áudio M4A com cronômetro em navegadores compatíveis e guardar novos envios offline em uma fila criptografada no IndexedDB, por conta, enquanto o aplicativo estiver aberto ou for reaberto e autenticado. A fila não substitui um histórico completo offline após reiniciar.
 
 Para receber notificações com o aplicativo fechado, instale-o na tela inicial (iOS/iPadOS 16.4 ou superior), entre na conta e ative **⋮ → Configurações → Notificações e contador no ícone**, autorizando a solicitação do sistema. Cada nova mensagem não lida pode gerar uma notificação do sistema sem revelar o conteúdo privado. O emblema numérico no ícone é atualizado com o total de mensagens não lidas, inclusive durante o recebimento de Web Push em segundo plano, e é reduzido ou removido ao ler as mensagens. Em Ajustes do iOS, permita notificações, emblemas, central de notificações e banners conforme sua preferência. Se ler em outro aparelho, o emblema é reconciliado quando o PWA é aberto novamente ou recebe outro push. Ao abrir o FamilyChat, o cartão central é exibido para solicitações ainda pendentes, de acordo com a política de lembretes. O iOS não permite que um PWA desenhe o cartão por cima de outros aplicativos. Não há garantia de entrega quando o sistema limita as notificações, e a entrega em iPhone físico, gravação de voz e aparência final no Safari ainda precisam de validação no aparelho.
 
@@ -117,8 +117,8 @@ Mantenha o código e a senha em privado. O convite é de uso único.
 Na tela **Conversas**, toque em **Família** para falar no grupo ou no nome de um integrante para conversar individualmente. A seta de voltar retorna à lista.
 
 - **Texto:** digite no campo Mensagem e toque no botão de envio.
-- **Imagem:** toque no botão +, selecione uma foto, confira a prévia e confirme o envio. Toque em Ver imagem para visualizar uma foto recebida.
-- **Áudio:** com o campo de texto vazio, toque no microfone, grave, toque em Revisar, ouça se desejar e confirme o envio ou descarte. Na conversa, use os botões de reprodução e parada.
+- **Imagem:** toque no botão +, selecione uma foto, confira a prévia, adicione uma legenda opcional e confirme o envio. Toque na imagem recebida para abrir em tela cheia com zoom e opção de salvar no aparelho.
+- **Áudio:** com o campo de texto vazio, toque no microfone, acompanhe a gravação, toque em Revisar, ouça se desejar e confirme o envio ou descarte. Na conversa, use Play/Pause, a barra de progresso e o controle de velocidade (`1x`, `1.5x`, `2x`).
 - **Busca:** toque na lupa da conversa e digite o texto. A conversa vai até a ocorrência mais recente, destaca o termo encontrado e permite navegar pelas setas entre até 100 mensagens correspondentes, incluindo mensagens antigas. O contador indica a posição na busca; feche a busca para voltar às mensagens recentes. Requer conexão.
 - **Responder a uma mensagem:** mantenha pressionado um balão recebido e escreva sua resposta.
 

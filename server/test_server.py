@@ -448,4 +448,68 @@ class FamilyChatTest(unittest.TestCase):
         c,tc=self.account("c@example.com","C")
         self.assertEqual(self.call("/v1/history",{"target":0},tc)[1]["messages"],[])
 
+    def test_image_captions_compatibility_search_and_previews(self):
+        import base64
+        a,ta=self.account("cap-a@example.com","A")
+        b,tb=self.account("cap-b@example.com","B")
+        c,tc=self.account("cap-c@example.com","C")
+        jpeg=base64.b64encode(b"\xff\xd8\xfftest-caption\xff\xd9").decode()
+        audio=base64.b64encode(b"\x00\x00\x00\x18ftypM4A test").decode()
+
+        # 1.1.0 image with optional caption and idempotent retry / conflict
+        with_cap={"target":b,"body":"","caption":"  Almoço de domingo  ","client_id":"cap-img-001","media_kind":"image","media":jpeg}
+        status,r=self.call("/v1/send",with_cap,ta)
+        self.assertEqual(status,200)
+        mid=r["id"]
+        self.assertEqual(self.call("/v1/send",with_cap,ta),(200,{"id":mid}))
+        self.assertEqual(self.call("/v1/send",dict(with_cap,caption="Almoço de domingo"),ta),(200,{"id":mid}))
+        self.assertEqual(self.call("/v1/send",dict(with_cap,caption="Outra legenda"),ta)[0],409)
+
+        # Conversation list returns media_kind == "image" and caption in last.body
+        convs=self.call("/v1/conversations",token=tb)[1]["conversations"]
+        direct=next(item for item in convs if item["id"]==a)
+        self.assertEqual(direct["last"]["media_kind"],"image")
+        self.assertEqual(direct["last"]["body"],"Almoço de domingo")
+
+        # Search finds image by caption and respects access isolation
+        found=self.call("/v1/search",{"target":a,"query":"ALMOÇO"},tb)[1]["messages"]
+        self.assertEqual([m["id"] for m in found],[mid])
+        self.assertEqual(found[0]["media_kind"],"image")
+        self.assertEqual(self.call("/v1/search",{"target":a,"query":"Almoço"},tc)[1]["messages"],[])
+
+        # Reply preview prefixes "📷 " when citing captioned photo
+        status,rep=self.call("/v1/send",{"target":a,"body":"Que delícia!","reply":mid,"client_id":"cap-rep-001"},tb)
+        self.assertEqual(status,200)
+        hist=self.call("/v1/history",{"target":b},ta)[1]["messages"]
+        reply_msg=next(m for m in hist if m["id"]==rep["id"])
+        self.assertEqual(reply_msg["reply_preview"],"📷 Almoço de domingo")
+
+        # 1.1.0 image with empty caption falls back to "📷 Imagem"
+        no_cap={"target":b,"body":"","caption":"   ","client_id":"cap-img-002","media_kind":"image","media":jpeg}
+        status,r2=self.call("/v1/send",no_cap,ta)
+        self.assertEqual(status,200)
+        hist=self.call("/v1/history",{"target":a},tb)[1]["messages"]
+        msg2=next(m for m in hist if m["id"]==r2["id"])
+        self.assertEqual(msg2["body"],"📷 Imagem")
+        status,rep2=self.call("/v1/send",{"target":a,"body":"Legal","reply":r2["id"],"client_id":"cap-rep-002"},tb)
+        self.assertEqual(status,200)
+        hist=self.call("/v1/history",{"target":b},ta)[1]["messages"]
+        self.assertEqual(next(m for m in hist if m["id"]==rep2["id"])["reply_preview"],"📷 Imagem")
+
+        # 1.0.6 legacy compatibility (body="mídia" -> "📷 Imagem" + idempotent retry)
+        legacy={"target":b,"body":"mídia","client_id":"cap-legacy-001","media_kind":"image","media":jpeg}
+        status,r3=self.call("/v1/send",legacy,ta)
+        self.assertEqual(status,200)
+        self.assertEqual(self.call("/v1/send",legacy,ta),(200,{"id":r3["id"]}))
+        self.assertEqual(self.call("/v1/send",dict(legacy,body="📷 Imagem"),ta),(200,{"id":r3["id"]}))
+        hist=self.call("/v1/history",{"target":a},tb)[1]["messages"]
+        self.assertEqual(next(m for m in hist if m["id"]==r3["id"])["body"],"📷 Imagem")
+
+        # Validation: caption > 4000 chars, non-string caption, caption on audio
+        self.assertEqual(self.call("/v1/send",dict(with_cap,client_id="cap-long-001",caption="a"*4001),ta)[0],400)
+        self.assertEqual(self.call("/v1/send",dict(with_cap,client_id="cap-type-001",caption=123),ta)[0],400)
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"","caption":"texto","client_id":"cap-aud-001","media_kind":"audio","media":audio},ta)[0],400)
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"","caption":123,"client_id":"cap-aud-002","media_kind":"audio","media":audio},ta)[0],400)
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"","caption":"","client_id":"cap-aud-003","media_kind":"audio","media":audio},ta)[0],200)
+
 if __name__=="__main__": unittest.main()
