@@ -74,6 +74,11 @@ public class MainActivity extends Activity {
     boolean pendingRecord=false;
     boolean choosingImage=false,savingImage=false;
     byte[] pendingSaveBytes=null;
+    boolean hasMoreOlder=false,loadingOlder=false,preservePrependScroll=false;
+    int prependOldHeight=0,prependOldY=0;
+    final java.util.HashMap<Long,View> bubbleViewsByMid=new java.util.HashMap<>();
+    long flashHighlightMid=0;
+    Runnable clearFlashHighlight;
     final java.util.Set<Dialog> activeDialogs=java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
     void showTracked(Dialog dialog){activeDialogs.add(dialog);dialog.show();}
     void dismissDialogs(){for(Dialog dialog:new java.util.ArrayList<>(activeDialogs))if(dialog.isShowing())dialog.dismiss();activeDialogs.clear();}
@@ -130,14 +135,25 @@ public class MainActivity extends Activity {
         boolean changed=listing||target!=dest;target=dest;reply=parent;targetName=name==null?(target==0?"Família":"Conversa"):name;
         if(changed)chat();else updateTitle();
     }}
+    void clearChatTransientState(){
+        if(clearFlashHighlight!=null){main.removeCallbacks(clearFlashHighlight);clearFlashHighlight=null;}
+        flashHighlightMid=0;
+        hasMoreOlder=false;loadingOlder=false;preservePrependScroll=false;
+        prependOldHeight=0;prependOldY=0;
+        bubbleViewsByMid.clear();
+        audioRowViews.clear();
+        audioDurationsMs.clear();
+    }
     void endLocalSession(){
-        pendingRecord=false;dismissDialogs();
+        pendingRecord=false;choosingImage=false;savingImage=false;pendingSaveBytes=null;
+        clearChatTransientState();
+        dismissDialogs();
         stopService(new Intent(this,MessageService.class));
         if(recorder!=null)finishRecording(false);if(voicePreview!=null)voicePreview.dismiss();
         Api.clear(this);auth(false);
     }
     void auth(boolean register){
-        logged=false;listing=false;busy=false;messages=null;scroll=null;input=null;important=null;attachButton=null;micButton=null;sendButton=null;historySnapshot=new JSONArray();listJson="";imageCache.evictAll();loadingImages.clear();stopAudio();page();root.setBackgroundColor(BG);
+        logged=false;listing=false;busy=false;messages=null;scroll=null;input=null;important=null;attachButton=null;micButton=null;sendButton=null;historySnapshot=new JSONArray();listJson="";imageCache.evictAll();loadingImages.clear();pendingSaveBytes=null;savingImage=false;choosingImage=false;clearChatTransientState();stopAudio();page();root.setBackgroundColor(BG);
         ScrollView loginScroll=new ScrollView(this);loginScroll.setFillViewport(true);LinearLayout form=vertical();form.setPadding(dp(16),0,dp(16),dp(16));loginScroll.addView(form);root.addView(loginScroll,new LinearLayout.LayoutParams(-1,0,1));
         ImageView logo=brandLogo();LinearLayout.LayoutParams logoParams=new LinearLayout.LayoutParams(dp(132),dp(132));logoParams.gravity=Gravity.CENTER_HORIZONTAL;logoParams.topMargin=dp(12);form.addView(logo,logoParams);
         TextView brand=text("FamilyChat",26);brand.setGravity(Gravity.CENTER);brand.setTypeface(null,Typeface.BOLD);brand.setTextColor(ACCENT);form.addView(brand);
@@ -246,7 +262,7 @@ public class MainActivity extends Activity {
         showTracked(dialog);
     }
     void chat(){
-        stopAudio();clearSearchState();historyAnchor=0;jumpToAnchor=false;logged=true;listing=false;lastJson="";loadedTarget=-1;historySnapshot=new JSONArray();audioRowViews.clear();page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));top.setBackgroundColor(GREEN);
+        stopAudio();clearChatTransientState();clearSearchState();historyAnchor=0;jumpToAnchor=false;logged=true;listing=false;lastJson="";loadedTarget=-1;historySnapshot=new JSONArray();page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));top.setBackgroundColor(GREEN);
         Button people=iconButton("‹","Conversas",GREEN);top.addView(people,new LinearLayout.LayoutParams(dp(48),dp(48)));
         View avatar=contactAvatar(target,targetName,20);top.addView(avatar,new LinearLayout.LayoutParams(dp(42),dp(42)));
         LinearLayout names=vertical();names.setPadding(dp(12),0,0,0);status=text("Família",19);status.setTextColor(Color.WHITE);status.setTypeface(null,Typeface.BOLD);names.addView(status);
@@ -524,6 +540,7 @@ public class MainActivity extends Activity {
     }
     void returnToRecent(){
         historyAnchor=0;jumpToAnchor=false;lastJson="";loadedTarget=-1;
+        hasMoreOlder=false;loadingOlder=false;preservePrependScroll=false;
         recentMessages.setVisibility(View.GONE);
         load();
     }
@@ -895,6 +912,217 @@ public class MainActivity extends Activity {
         queueIo.execute(()->{try{if(!session.equals(Api.token(this)))throw new IOException("Sessão alterada");Outbox.enqueue(this,uid,Api.obj("target",dest,"body",body,"important",flag,"client_id",id,"reply",parent==0?JSONObject.NULL:parent));runOnUiThread(()->{busy=false;b.setEnabled(true);if(!session.equals(Api.token(this)))return;Outbox.kick(this);if(logged&&!listing&&target==dest){if(input.getText().toString().trim().equals(body))input.setText("");important.setChecked(alwaysReply());reply=0;updateTitle();load();}Toast.makeText(this,"Mensagem na fila de envio",Toast.LENGTH_SHORT).show();});}
         catch(Exception e){runOnUiThread(()->{busy=false;b.setEnabled(true);error(e);});}});}
     JSONArray historySnapshot=new JSONArray();
+    void ackBatch(JSONArray batch,long uid,String session){
+        if(!visible||batch==null||batch.length()==0)return;
+        JSONArray read=new JSONArray();
+        for(int i=0;i<batch.length();i++){
+            JSONObject m=batch.optJSONObject(i);
+            if(m==null)continue;
+            if(m.optLong("sender")!=uid&&!m.optBoolean("deleted",false))read.put(m.optLong("id"));
+        }
+        if(read.length()==0)return;
+        io.execute(()->{try{if(session.equals(Api.token(this)))Api.callSession(this,"/v1/ack",Api.obj("ids",read,"seen",true),session);}catch(Exception ignored){}});
+    }
+    JSONArray mergeHistoryWindow(JSONArray existing,JSONArray latest){
+        if(existing==null||existing.length()==0||latest==null||latest.length()==0)return latest==null?new JSONArray():latest;
+        long existingFirst=existing.optJSONObject(0)!=null?existing.optJSONObject(0).optLong("id",Long.MAX_VALUE):Long.MAX_VALUE;
+        long latestFirst=latest.optJSONObject(0)!=null?latest.optJSONObject(0).optLong("id",0):0;
+        if(existingFirst>=latestFirst)return latest;
+        java.util.ArrayList<JSONObject> combined=new java.util.ArrayList<>();
+        for(int i=0;i<existing.length();i++){
+            JSONObject m=existing.optJSONObject(i);
+            if(m!=null&&m.optLong("id",0)<latestFirst)combined.add(m);
+        }
+        for(int i=0;i<latest.length();i++){
+            JSONObject m=latest.optJSONObject(i);
+            if(m!=null)combined.add(m);
+        }
+        int start=ChatPresentation.mergeWindowStart(combined.size(),ChatPresentation.MAX_HISTORY_MESSAGES);
+        JSONArray out=new JSONArray();
+        for(int i=start;i<combined.size();i++)out.put(combined.get(i));
+        return out;
+    }
+    JSONArray prependHistoryWindow(JSONArray older,JSONArray existing){
+        java.util.HashSet<Long> seenIds=new java.util.HashSet<>();
+        java.util.ArrayList<JSONObject> combined=new java.util.ArrayList<>();
+        if(older!=null)for(int i=0;i<older.length();i++){
+            JSONObject m=older.optJSONObject(i);
+            if(m!=null&&seenIds.add(m.optLong("id",0)))combined.add(m);
+        }
+        if(existing!=null)for(int i=0;i<existing.length();i++){
+            JSONObject m=existing.optJSONObject(i);
+            if(m!=null&&seenIds.add(m.optLong("id",0)))combined.add(m);
+        }
+        int start=ChatPresentation.mergeWindowStart(combined.size(),ChatPresentation.MAX_HISTORY_MESSAGES);
+        JSONArray out=new JSONArray();
+        for(int i=start;i<combined.size();i++)out.put(combined.get(i));
+        return out;
+    }
+    void loadOlderMessages(){
+        if(!logged||listing||loadingOlder||!hasMoreOlder||historyAnchor!=0||messages==null||scroll==null||historySnapshot.length()==0||historySnapshot.length()>=ChatPresentation.MAX_HISTORY_MESSAGES)return;
+        JSONObject first=historySnapshot.optJSONObject(0);
+        long oldestId=first!=null?first.optLong("id",0):0;
+        if(oldestId<=1)return;
+        loadingOlder=true;lastJson="";
+        long dest=target,uid=Api.prefs(this).getLong("uid",0);String session=Api.token(this);ScrollView current=scroll;
+        render(historySnapshot,dest,new JSONArray(),true);
+        io.execute(()->{
+            JSONArray queued;
+            try{queued=Outbox.list(this,uid,dest);}catch(Exception ex){queued=new JSONArray();}
+            final JSONArray pending=queued;
+            try{
+                JSONObject res=Api.callSession(this,"/v1/history",Api.obj("target",dest,"before",oldestId),session);
+                JSONArray older=res.getJSONArray("messages");
+                boolean more=res.optBoolean("has_more",false);
+                runOnUiThread(()->{
+                    loadingOlder=false;
+                    if(!logged||listing||scroll!=current||target!=dest||historyAnchor!=0||!session.equals(Api.token(this)))return;
+                    prependOldHeight=messages.getHeight();
+                    prependOldY=scroll.getScrollY();
+                    preservePrependScroll=true;
+                    historySnapshot=prependHistoryWindow(older,historySnapshot);
+                    hasMoreOlder=more&&historySnapshot.length()<ChatPresentation.MAX_HISTORY_MESSAGES;
+                    lastJson="";
+                    render(historySnapshot,dest,pending,true);
+                    ackBatch(older,uid,session);
+                });
+            }catch(Exception e){
+                runOnUiThread(()->{
+                    loadingOlder=false;
+                    if(!logged||listing||scroll!=current||target!=dest||!session.equals(Api.token(this)))return;
+                    lastJson="";render(historySnapshot,dest,pending,true);
+                    if(e instanceof Api.Failure&&((Api.Failure)e).status==401)endLocalSession();else error(e);
+                });
+            }
+        });
+    }
+    void jumpToMessage(long replyId){
+        if(replyId<=0||!logged||listing)return;
+        View targetView=bubbleViewsByMid.get(replyId);
+        if(targetView!=null&&scroll!=null&&messages!=null&&targetView.getParent()==messages){
+            scroll.smoothScrollTo(0,Math.max(0,targetView.getTop()-Math.max(dp(12),(scroll.getHeight()-targetView.getHeight())/2)));
+            if(clearFlashHighlight!=null)main.removeCallbacks(clearFlashHighlight);
+            if(flashHighlightMid>0&&flashHighlightMid!=replyId){
+                View prev=bubbleViewsByMid.get(flashHighlightMid);
+                if(prev!=null&&prev.getBackground() instanceof GradientDrawable){
+                    GradientDrawable pg=(GradientDrawable)prev.getBackground();
+                    pg.setStroke(flashHighlightMid==historyAnchor?dp(2):0,ACCENT);
+                }
+            }
+            flashHighlightMid=replyId;
+            if(targetView.getBackground() instanceof GradientDrawable){
+                ((GradientDrawable)targetView.getBackground()).setStroke(dp(2),0xffffd54f);
+            }
+            clearFlashHighlight=()->{
+                long oldId=flashHighlightMid;flashHighlightMid=0;clearFlashHighlight=null;
+                View v=bubbleViewsByMid.get(oldId);
+                if(v!=null&&v.getBackground() instanceof GradientDrawable){
+                    ((GradientDrawable)v.getBackground()).setStroke(oldId==historyAnchor?dp(2):0,ACCENT);
+                }
+            };
+            main.postDelayed(clearFlashHighlight,1600);
+            return;
+        }
+        openSearchResult(replyId);
+    }
+    void toggleReaction(long mid,String emoji){
+        if(!logged||listing||!ChatPresentation.isReactionAllowed(emoji))return;
+        long dest=target;String session=Api.token(this);
+        io.execute(()->{try{
+            JSONObject res=Api.callSession(this,"/v1/react",Api.obj("id",mid,"emoji",emoji),session);
+            JSONArray rx=res.optJSONArray("reactions");
+            runOnUiThread(()->{
+                if(!logged||listing||target!=dest||!session.equals(Api.token(this)))return;
+                for(int i=0;i<historySnapshot.length();i++){
+                    JSONObject row=historySnapshot.optJSONObject(i);
+                    if(row!=null&&row.optLong("id")==mid){try{row.put("reactions",rx==null?new JSONArray():rx);}catch(Exception ignored){}break;}
+                }
+                lastJson="";load();
+            });
+        }catch(Exception e){runOnUiThread(()->{if(e instanceof Api.Failure&&((Api.Failure)e).status==401)endLocalSession();else error(e);});}});
+    }
+    void confirmDeleteMessage(long mid){
+        if(!logged||listing)return;
+        String session=Api.token(this);long dest=target;long uid=Api.prefs(this).getLong("uid",0);
+        showTracked(new AlertDialog.Builder(this).setTitle("Apagar mensagem?").setMessage("A mensagem será apagada para todos na conversa.").setNegativeButton("Cancelar",null).setPositiveButton("Apagar",(d,w)->io.execute(()->{try{
+            Api.callSession(this,"/v1/delete",Api.obj("id",mid),session);
+            runOnUiThread(()->{
+                if(!logged||listing||target!=dest||!session.equals(Api.token(this)))return;
+                if(playingMid==mid||loadingAudioMid==mid)stopAudio();
+                imageCache.remove(uid+":"+mid);
+                for(int i=0;i<historySnapshot.length();i++){
+                    JSONObject row=historySnapshot.optJSONObject(i);
+                    if(row!=null&&row.optLong("id")==mid){
+                        try{row.put("deleted",true);row.put("body","Mensagem apagada");row.put("important",0);row.put("media_kind",JSONObject.NULL);row.put("reactions",new JSONArray());}catch(Exception ignored){}
+                        break;
+                    }
+                }
+                lastJson="";load();
+            });
+        }catch(Exception e){runOnUiThread(()->{if(e instanceof Api.Failure&&((Api.Failure)e).status==401)endLocalSession();else error(e);});}})).create());
+    }
+    void showMessageActions(JSONObject m){
+        if(m==null||m.optBoolean("deleted",false)||!logged||listing)return;
+        long uid=Api.prefs(this).getLong("uid",0);
+        long mid=m.optLong("id");
+        boolean own=m.optLong("sender")==uid;
+        JSONArray reactions=m.optJSONArray("reactions");
+        LinearLayout panel=vertical();panel.setPadding(dp(16),dp(10),dp(16),dp(8));
+        HorizontalScrollView emojiScroll=new HorizontalScrollView(this);emojiScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout emojiRow=new LinearLayout(this);emojiRow.setGravity(Gravity.CENTER_VERTICAL);
+        emojiScroll.addView(emojiRow);panel.addView(emojiScroll,new LinearLayout.LayoutParams(-1,-2));
+        final AlertDialog[] holder=new AlertDialog[1];
+        for(int i=0;i<ChatPresentation.REACTION_EMOJIS.length;i++){
+            String emoji=ChatPresentation.REACTION_EMOJIS[i];
+            String label=ChatPresentation.REACTION_LABELS[i];
+            boolean mine=false;
+            if(reactions!=null)for(int j=0;j<reactions.length();j++){
+                JSONObject r=reactions.optJSONObject(j);
+                if(r!=null&&emoji.equals(r.optString("emoji"))&&r.optBoolean("mine",false)){mine=true;break;}
+            }
+            Button eb=iconButton(emoji,label,mine?ACTION:SURFACE);
+            eb.setTextSize(22);
+            LinearLayout.LayoutParams elp=new LinearLayout.LayoutParams(dp(48),dp(48));
+            if(i>0)elp.leftMargin=dp(6);
+            emojiRow.addView(eb,elp);
+            eb.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();toggleReaction(mid,emoji);});
+        }
+        if(reactions!=null&&reactions.length()>0){
+            StringBuilder who=new StringBuilder();
+            for(int j=0;j<reactions.length();j++){
+                JSONObject r=reactions.optJSONObject(j);if(r==null)continue;
+                JSONArray namesArr=r.optJSONArray("names");
+                String[] names=new String[namesArr==null?0:namesArr.length()];
+                for(int k=0;k<names.length;k++)names[k]=namesArr.optString(k,"");
+                String line=ChatPresentation.formatReactionSummary(r.optString("emoji",""),names);
+                if(!line.isEmpty()){if(who.length()>0)who.append(" · ");who.append(line);}
+            }
+            if(who.length()>0){
+                TextView whoView=text(who.toString(),13);whoView.setTextColor(MUTED);whoView.setPadding(0,dp(10),0,dp(6));
+                panel.addView(whoView);
+            }
+        }
+        if(!own){
+            Button repBtn=button("Responder");repBtn.setMinHeight(dp(48));panel.addView(repBtn,new LinearLayout.LayoutParams(-1,-2));
+            repBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();reply=mid;updateTitle();if(input!=null)input.requestFocus();});
+        }
+        String copyable=ChatPresentation.copyableText(false,m.optString("media_kind",""),m.optString("body",""));
+        if(!copyable.isEmpty()){
+            Button copyBtn=button("Copiar");copyBtn.setMinHeight(dp(48));panel.addView(copyBtn,new LinearLayout.LayoutParams(-1,-2));
+            copyBtn.setOnClickListener(v->{
+                if(holder[0]!=null)holder[0].dismiss();
+                ClipboardManager cm=getSystemService(ClipboardManager.class);
+                if(cm!=null){cm.setPrimaryClip(ClipData.newPlainText("Mensagem FamilyChat",copyable));Toast.makeText(this,"Texto copiado",Toast.LENGTH_SHORT).show();}
+            });
+        }
+        if(own){
+            Button delBtn=button("Apagar");delBtn.setMinHeight(dp(48));delBtn.setTextColor(0xffffb4ab);panel.addView(delBtn,new LinearLayout.LayoutParams(-1,-2));
+            delBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();confirmDeleteMessage(mid);});
+        }
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Ações da mensagem").setView(panel).setNegativeButton("Fechar",null).create();
+        holder[0]=dialog;
+        showTracked(dialog);
+    }
     void load(){if(!logged||listing||fetching||messages==null)return;fetching=true;long dest=target,uid=Api.prefs(this).getLong("uid",0),anchor=historyAnchor;String session=Api.token(this);ScrollView current=scroll;
         io.execute(()->{JSONArray queued;
             try{queued=Outbox.list(this,uid,dest);}catch(Exception ex){queued=new JSONArray();}
@@ -903,29 +1131,85 @@ public class MainActivity extends Activity {
                 JSONArray cached=LocalHistory.get(this,session,uid,dest);
                 runOnUiThread(()->{if(logged&&!listing&&scroll==current&&target==dest&&historyAnchor==0&&session.equals(Api.token(this))&&loadedTarget!=dest){historySnapshot=cached==null?new JSONArray():cached;render(historySnapshot,dest,pending,false);}});
             }
-            try{JSONArray a=Api.callSession(this,"/v1/history",anchor==0?Api.obj("target",dest):Api.obj("target",dest,"anchor",anchor),session).getJSONArray("messages");
-                if(anchor==0)LocalHistory.put(this,session,uid,dest,a);
-                runOnUiThread(()->{fetching=false;if(!logged||listing||!session.equals(Api.token(this)))return;if(scroll!=current||target!=dest||historyAnchor!=anchor){load();return;}if(anchor==0)historySnapshot=a;render(a,dest,pending,true);});}
+            try{JSONObject res=Api.callSession(this,"/v1/history",anchor==0?Api.obj("target",dest):Api.obj("target",dest,"anchor",anchor),session);
+                JSONArray latest=res.getJSONArray("messages");
+                boolean more=res.optBoolean("has_more",false);
+                if(anchor==0)LocalHistory.put(this,session,uid,dest,latest);
+                runOnUiThread(()->{fetching=false;if(!logged||listing||!session.equals(Api.token(this)))return;if(scroll!=current||target!=dest||historyAnchor!=anchor){load();return;}
+                    if(anchor==0){
+                        boolean expanded=loadedTarget==dest&&historySnapshot.length()>0&&latest.length()>0&&historySnapshot.optJSONObject(0)!=null&&latest.optJSONObject(0)!=null&&historySnapshot.optJSONObject(0).optLong("id")<latest.optJSONObject(0).optLong("id");
+                        historySnapshot=expanded?mergeHistoryWindow(historySnapshot,latest):latest;
+                        hasMoreOlder=(expanded?hasMoreOlder:more)&&historySnapshot.length()<ChatPresentation.MAX_HISTORY_MESSAGES;
+                        render(historySnapshot,dest,pending,true);
+                        ackBatch(latest,uid,session);
+                    }else{
+                        hasMoreOlder=more;
+                        render(latest,dest,pending,true);
+                    }
+                });}
             catch(Exception e){runOnUiThread(()->{fetching=false;if(!logged||listing||!session.equals(Api.token(this)))return;if(scroll!=current||target!=dest||historyAnchor!=anchor){load();return;}if(e instanceof Api.Failure&&((Api.Failure)e).status==401){endLocalSession();}else if(anchor!=0){if(jumpToAnchor){error(e);returnToRecent();}}else render(loadedTarget==dest?historySnapshot:new JSONArray(),dest,pending,false);});}});
     }
-    void render(JSONArray a,long dest,JSONArray pending,boolean connected){String raw=a.toString()+pending.toString()+connected;status.setText(targetName+(connected?"":" • sem conexão"));if(raw.equals(lastJson)&&loadedTarget==dest&&!jumpToAnchor)return;if(userSeekingAudio){deferredAudioRender=true;return;}boolean atBottom=historyAnchor==0&&(loadedTarget!=dest||messages.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80));int oldY=scroll.getScrollY();lastJson=raw;loadedTarget=dest;audioRowViews.clear();messages.removeAllViews();JSONArray read=new JSONArray();long uid=Api.prefs(this).getLong("uid",0);java.util.Set<String> confirmed=new java.util.HashSet<>();String lastDay="";View selected=null;
-        for(int i=0;i<a.length();i++){JSONObject m=a.optJSONObject(i);if(m==null)continue;boolean own=m.optLong("sender")==uid;long mid=m.optLong("id");if(own)confirmed.add(m.optString("client_id"));
+    void render(JSONArray a,long dest,JSONArray pending,boolean connected){String raw=a.toString()+pending.toString()+connected+hasMoreOlder+loadingOlder;status.setText(targetName+(connected?"":" • sem conexão"));if(raw.equals(lastJson)&&loadedTarget==dest&&!jumpToAnchor&&!preservePrependScroll)return;if(userSeekingAudio){deferredAudioRender=true;return;}boolean keepPrepend=preservePrependScroll;int oldH=prependOldHeight,oldPrependY=prependOldY;preservePrependScroll=false;boolean atBottom=!keepPrepend&&historyAnchor==0&&(loadedTarget!=dest||messages.getHeight()-scroll.getHeight()-scroll.getScrollY()<dp(80));int oldY=scroll.getScrollY();lastJson=raw;loadedTarget=dest;audioRowViews.clear();bubbleViewsByMid.clear();messages.removeAllViews();long uid=Api.prefs(this).getLong("uid",0);java.util.Set<String> confirmed=new java.util.HashSet<>();String lastDay="";View selected=null;
+        if(hasMoreOlder&&historyAnchor==0&&a.length()>0&&a.length()<ChatPresentation.MAX_HISTORY_MESSAGES){
+            Button loadOlder=button(loadingOlder?"Carregando…":"Carregar mensagens anteriores");
+            loadOlder.setEnabled(!loadingOlder);loadOlder.setMinHeight(dp(44));loadOlder.setTextColor(ACCENT);loadOlder.setBackground(rounded(0xff243840,20));
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);lp.gravity=Gravity.CENTER_HORIZONTAL;lp.setMargins(0,dp(4),0,dp(8));
+            messages.addView(loadOlder,lp);
+            loadOlder.setOnClickListener(v->loadOlderMessages());
+        }
+        for(int i=0;i<a.length();i++){JSONObject m=a.optJSONObject(i);if(m==null)continue;boolean own=m.optLong("sender")==uid;long mid=m.optLong("id");boolean deleted=m.optBoolean("deleted",false);if(own)confirmed.add(m.optString("client_id"));
             String day=new SimpleDateFormat("dd/MM/yyyy",Locale.getDefault()).format(new Date(m.optLong("created")*1000));if(!day.equals(lastDay)){TextView date=text(day,12);date.setGravity(Gravity.CENTER);date.setTextColor(MUTED);date.setPadding(0,dp(8),0,dp(8));messages.addView(date);lastDay=day;}
             LinearLayout bubble=vertical();bubble.setPadding(dp(12),dp(8),dp(12),dp(8));android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();bg.setColor(own?0xff16483e:SURFACE);bg.setCornerRadius(dp(12));bubble.setBackground(bg);
-            if(mid==historyAnchor){bg.setStroke(dp(2),ACCENT);selected=bubble;}
+            if(mid==flashHighlightMid)bg.setStroke(dp(2),0xffffd54f);
+            else if(mid==historyAnchor){bg.setStroke(dp(2),ACCENT);selected=bubble;}
             LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.gravity=own?Gravity.END:Gravity.START;p.setMargins(dp(4),dp(4),dp(4),dp(4));messages.addView(bubble,p);
-            TextView label=text((own?"Você":m.optString("sender_name"))+(m.optInt("important")!=0?" • Importante":""),12);label.setTypeface(null,Typeface.BOLD);bubble.addView(label);
-            if(!m.isNull("reply_preview")&&m.has("reply_preview")){TextView quote=text("↳ "+m.optString("reply_preview"),12);quote.setTextColor(MUTED);quote.setMaxWidth(dp(260));quote.setMaxLines(2);quote.setEllipsize(android.text.TextUtils.TruncateAt.END);quote.setPadding(dp(6),dp(4),dp(6),dp(4));quote.setBackground(rounded(0xff25433f,6));bubble.addView(quote);}
+            bubbleViewsByMid.put(mid,bubble);
+            TextView label=text((own?"Você":m.optString("sender_name"))+(!deleted&&m.optInt("important")!=0?" • Importante":""),12);label.setTypeface(null,Typeface.BOLD);bubble.addView(label);
+            if(!m.isNull("reply_preview")&&m.has("reply_preview")){
+                TextView quote=text("↳ "+m.optString("reply_preview"),12);quote.setTextColor(MUTED);quote.setMaxWidth(dp(260));quote.setMaxLines(2);quote.setEllipsize(android.text.TextUtils.TruncateAt.END);quote.setPadding(dp(8),dp(6),dp(8),dp(6));quote.setBackground(rounded(0xff25433f,6));bubble.addView(quote);
+                long replyId=m.optLong("reply",0);
+                if(replyId>0){quote.setContentDescription("Ir para mensagem citada");quote.setOnClickListener(v->jumpToMessage(replyId));}
+            }
+            if(deleted){
+                if(playingMid==mid||loadingAudioMid==mid)stopAudio();
+                imageCache.remove(uid+":"+mid);
+                TextView delView=text("Mensagem apagada",15);delView.setTextColor(MUTED);delView.setTypeface(null,Typeface.ITALIC);delView.setPadding(0,dp(4),0,dp(4));bubble.addView(delView);
+                String time=new SimpleDateFormat("HH:mm",Locale.getDefault()).format(new Date(m.optLong("created")*1000));
+                TextView stamp=text(time,11);stamp.setGravity(Gravity.END);stamp.setTextColor(MUTED);bubble.addView(stamp);
+                continue;
+            }
             if(m.optInt("important")!=0){TextView flag=text("! Resposta solicitada",11);flag.setTextColor(0xffffcc80);bubble.addView(flag);}
             String kind=m.optString("media_kind","");
             if(kind.equals("image"))imageBubble(bubble,mid,m.optString("body",""));
             else if(kind.equals("audio"))audioBubble(bubble,mid);
             else{TextView body=text(m.optString("body"),16);body.setMaxWidth(dp(280));highlightSearch(body,m.optString("body"));bubble.addView(body);}
+            JSONArray reactions=m.optJSONArray("reactions");
+            if(reactions!=null&&reactions.length()>0){
+                HorizontalScrollView rxScroll=new HorizontalScrollView(this);rxScroll.setHorizontalScrollBarEnabled(false);
+                LinearLayout rxRow=new LinearLayout(this);rxRow.setGravity(Gravity.CENTER_VERTICAL);rxRow.setPadding(0,dp(6),0,dp(2));
+                rxScroll.addView(rxRow);
+                for(int rIdx=0;rIdx<reactions.length();rIdx++){
+                    JSONObject rx=reactions.optJSONObject(rIdx);if(rx==null)continue;
+                    String emoji=rx.optString("emoji","");int count=rx.optInt("count",0);boolean mine=rx.optBoolean("mine",false);
+                    if(emoji.isEmpty()||count<=0)continue;
+                    Button chip=button(emoji+" "+count);chip.setTextSize(13);chip.setTextColor(mine?Color.WHITE:INK);
+                    chip.setMinWidth(dp(44));chip.setMinimumWidth(dp(44));chip.setMinHeight(dp(44));chip.setMinimumHeight(dp(44));
+                    chip.setPadding(dp(10),0,dp(10),0);
+                    GradientDrawable chipBg=rounded(mine?0xff184a40:0xff1a2b31,18);
+                    chipBg.setStroke(dp(1),mine?ACCENT:0xff324a52);chip.setBackground(chipBg);
+                    LinearLayout.LayoutParams clp=new LinearLayout.LayoutParams(-2,dp(44));
+                    if(rIdx>0)clp.leftMargin=dp(6);
+                    rxRow.addView(chip,clp);
+                    chip.setOnClickListener(v->toggleReaction(mid,emoji));
+                }
+                bubble.addView(rxScroll,new LinearLayout.LayoutParams(-2,-2));
+            }
             String time=new SimpleDateFormat("HH:mm",Locale.getDefault()).format(new Date(m.optLong("created")*1000));
             int recipients=m.optInt("recipients"),answered=m.optInt("replied");
             String receipt=own?(m.optInt("important")!=0&&recipients>0?" · "+answered+"/"+recipients+" respostas":answered>0?" · Respondida":m.optInt("seen")>=recipients&&m.optInt("seen")>0?" ✓✓":m.optInt("delivered")>=recipients&&m.optInt("delivered")>0?" ✓✓":" ✓"):"";
             TextView stamp=text(time+receipt,11);stamp.setGravity(Gravity.END);stamp.setTextColor(own&&m.optInt("seen")>0?0xff74c9ff:MUTED);bubble.addView(stamp);
-            if(!own){if(visible&&connected)read.put(mid);bubble.setOnLongClickListener(v->{reply=mid;updateTitle();input.requestFocus();return true;});
+            bubble.setOnLongClickListener(v->{showMessageActions(m);return true;});
+            if(!own){
                 if(m.optInt("important")!=0&&m.has("my_replied")&&m.optLong("my_replied")==0){Button answer=button("Responder");bubble.addView(answer);answer.setOnClickListener(v->{reply=mid;updateTitle();input.requestFocus();});}
                 else if(m.optInt("important")!=0&&m.optLong("my_replied")>0){TextView resolved=text("✓ Respondida",11);resolved.setTextColor(ACCENT);bubble.addView(resolved);}
             }
@@ -942,10 +1226,10 @@ public class MainActivity extends Activity {
             public void onGlobalLayout(){
                 current.getViewTreeObserver().removeOnGlobalLayoutListener(this);
                 if(scroll!=current||messages!=rows||historyAnchor!=anchor)return;
-                if(focus!=null&&focus.getParent()==rows){current.scrollTo(0,Math.max(0,focus.getTop()-Math.max(dp(12),(current.getHeight()-focus.getHeight())/2)));jumpToAnchor=false;}
+                if(keepPrepend){int delta=rows.getHeight()-oldH;current.scrollTo(0,oldPrependY+Math.max(0,delta));}
+                else if(focus!=null&&focus.getParent()==rows){current.scrollTo(0,Math.max(0,focus.getTop()-Math.max(dp(12),(current.getHeight()-focus.getHeight())/2)));jumpToAnchor=false;}
                 else if(!jumpToAnchor)current.scrollTo(0,atBottom?Math.max(0,rows.getHeight()-current.getHeight()):oldY);
             }
         });
-        if(read.length()>0){String session=Api.token(this);io.execute(()->{try{if(session.equals(Api.token(this)))Api.callSession(this,"/v1/ack",Api.obj("ids",read,"seen",true),session);}catch(Exception ignored){}});}
     }
 }

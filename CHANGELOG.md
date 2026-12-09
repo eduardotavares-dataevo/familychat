@@ -2,6 +2,21 @@
 
 Este histórico resume as melhorias e correções de cada versão publicada. Os detalhes técnicos de testes e implantação estão em [docs/OPERACAO.md](docs/OPERACAO.md).
 
+## [1.2.0] - 2026-12-09
+
+- **Novidades (Interação e navegação na conversa — Android e PWA):**
+  - Reações rápidas com 6 emojis (`👍`, `❤️`, `😂`, `😮`, `😢`, `🙏`) exibidas em chips tocáveis abaixo da mensagem, com lista de quem reagiu e alternância direta pelo chip ou pelo menu de ações (toque longo na bolha no Android; botão `⋯` no PWA).
+  - Menu unificado de ações na mensagem: copiar texto ou legenda de foto, responder (em mensagens recebidas) e apagar a própria mensagem para todos com confirmação, removendo anexos e reações e substituindo o conteúdo por `Mensagem apagada`.
+  - Paginação real do histórico com o botão **Carregar mensagens anteriores** (até 500 mensagens carregadas na conversa), preservando a posição exata de rolagem e mantendo as mensagens antigas visíveis durante a atualização periódica de 4 segundos.
+  - Citações clicáveis nas respostas: tocar na mensagem citada rola e destaca a mensagem original quando ela já está carregada, ou abre o trecho histórico ao redor com o botão **Voltar às mensagens recentes**.
+  - Esquema SQLite expandido apenas de forma aditiva (novas tabelas `reactions` e `deleted_messages`), preservando compatibilidade com clientes 1.0.6/1.1.0, rotina de backup e reversão segura.
+- **Correções:**
+  - Garantida a limpeza completa de estados locais de áudio, salvamento de foto, paginação e referências de bolhas ao trocar de conversa ou encerrar sessão no Android.
+  - Corrigida a limitação de leitura em lote (`/v1/ack`) para enviar confirmações apenas do lote recém-recebido (dentro do limite de 100 itens), evitando falhas em conversas paginadas com mais de 100 mensagens.
+  - Garantida no PWA a preservação da rolagem ao reagir, apagar ou carregar mensagens antigas e o retorno limpo às últimas 100 mensagens contíguas ao sair de uma âncora de busca ou citação.
+- **Validação:** 21 testes Python (incluindo reações, exclusão lógica, paginação e verificação de backup/chaves estrangeiras), testes de Service Worker (`familychat-shell-120`), 80 verificações Java (`ReminderPolicyTest`, `SyncPolicyTest`, `ChatPresentationTest`), sintaxe JavaScript, validação ponta a ponta no navegador com banco isolado sob CSP estrita (135 mensagens contíguas, preservação de rolagem, ações, reações, exclusão e saída de âncora sem erros), compilação e lint de release (0 erros); APK assinado com o certificado original, backup pré-publicação verificado e todos os arquivos publicados conferidos byte a byte via HTTPS.
+- **Limitações e pendências:** validação física em iPhone/Safari e Android (reações, exclusão, paginação, salto para citação, zoom, salvar fotos, gravação M4A, Web Push, emblema e cartão central) pendente; criptografia ponta a ponta ainda não implementada.
+
 ## [1.1.0] - 2026-12-09
 
 - **Novidades (Mídia e fluidez — Android e PWA):**

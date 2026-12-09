@@ -22,8 +22,11 @@ from urllib.parse import urlsplit, parse_qs
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "1.1.0"
-VERSION_CODE = 110
+VERSION = "1.2.0"
+VERSION_CODE = 120
+REACTION_EMOJIS = ("👍", "❤️", "😂", "😮", "😢", "🙏")
+REACTION_ORDER = {e: i for i, e in enumerate(REACTION_EMOJIS)}
+DELETED_BODY = "Mensagem apagada"
 WEB = Path(__file__).resolve().parent / "web"
 WEB_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
              "/app/": ("app.html", "text/html; charset=utf-8"),
@@ -51,9 +54,12 @@ CREATE TABLE IF NOT EXISTS receipts(mid INTEGER REFERENCES messages(id), uid INT
 CREATE TABLE IF NOT EXISTS attachments(mid INTEGER PRIMARY KEY REFERENCES messages(id), kind TEXT NOT NULL CHECK(kind IN ('image','audio')), content BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS push_keys(id INTEGER PRIMARY KEY CHECK(id=1), pem TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS push_subscriptions(endpoint TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(digest) ON DELETE CASCADE, p256dh TEXT NOT NULL, auth TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS reactions(mid INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, uid INTEGER NOT NULL REFERENCES accounts(id), emoji TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(mid, uid));
+CREATE TABLE IF NOT EXISTS deleted_messages(mid INTEGER PRIMARY KEY REFERENCES messages(id), deleted_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS push_session ON push_subscriptions(session);
 CREATE INDEX IF NOT EXISTS message_target ON messages(target,id);
 CREATE INDEX IF NOT EXISTS receipt_user ON receipts(uid,mid);
+CREATE INDEX IF NOT EXISTS reaction_mid ON reactions(mid);
 """
 def valid_push_endpoint(endpoint):
     if not isinstance(endpoint,str) or len(endpoint)>2048 or any(ord(x)<33 for x in endpoint): return False
@@ -78,8 +84,30 @@ def push_key(c):
     pub=key.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.UncompressedPoint)
     return base64.urlsafe_b64encode(pub).decode().rstrip("=")
 
+def normalize_reaction(emoji):
+    s=emoji.strip()
+    return "❤️" if s=="\u2764" else s
+
+def reactions_for_messages(c,mids,uid):
+    if not mids: return {}
+    placeholders=",".join("?" for _ in mids)
+    rows=c.execute(f"""SELECT r.mid,r.uid,r.emoji,a.name FROM reactions r
+        JOIN accounts a ON a.id=r.uid WHERE r.mid IN ({placeholders})
+        ORDER BY r.mid,r.created ASC,r.uid ASC""",tuple(mids)).fetchall()
+    grouped=defaultdict(lambda:defaultdict(lambda:{"names":[],"mine":False}))
+    for r in rows:
+        bucket=grouped[r["mid"]][r["emoji"]]
+        bucket["names"].append(r["name"])
+        if r["uid"]==uid: bucket["mine"]=True
+    out={}
+    for mid,by_emoji in grouped.items():
+        items=[{"emoji":e,"count":len(v["names"]),"mine":v["mine"],"names":v["names"]} for e,v in by_emoji.items()]
+        items.sort(key=lambda x:(-x["count"],REACTION_ORDER.get(x["emoji"],99)))
+        out[mid]=items
+    return out
+
 def unread_count(c,uid):
-    return c.execute("SELECT COUNT(*) FROM receipts WHERE uid=? AND seen=0",(uid,)).fetchone()[0]
+    return c.execute("SELECT COUNT(*) FROM receipts r WHERE r.uid=? AND r.seen=0 AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=r.mid)",(uid,)).fetchone()[0]
 
 def push_worker():
     from pywebpush import webpush, WebPushException
@@ -96,6 +124,7 @@ def push_worker():
                 rows=c.execute("""SELECT p.*,m.important,s.uid FROM push_subscriptions p
                     JOIN sessions s ON s.digest=p.session JOIN receipts r ON r.uid=s.uid
                     JOIN messages m ON m.id=r.mid WHERE r.mid=? AND s.expires>? AND r.seen=0
+                    AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=r.mid)
                     AND s.uid NOT IN (SELECT uid FROM disabled_accounts)""",(mid,now())).fetchall()
             if not key: continue
             # pywebpush expects a base64url DER key or a PEM filename.
@@ -105,7 +134,7 @@ def push_worker():
             for r in rows:
                 if not valid_push_endpoint(r["endpoint"]): continue
                 with db() as c:
-                    active=c.execute("SELECT 1 FROM push_subscriptions p JOIN sessions s ON s.digest=p.session JOIN receipts r ON r.uid=s.uid WHERE p.endpoint=? AND p.session=? AND s.expires>? AND r.mid=? AND r.seen=0 AND s.uid NOT IN (SELECT uid FROM disabled_accounts)",(r["endpoint"],r["session"],now(),mid)).fetchone()
+                    active=c.execute("SELECT 1 FROM push_subscriptions p JOIN sessions s ON s.digest=p.session JOIN receipts r ON r.uid=s.uid WHERE p.endpoint=? AND p.session=? AND s.expires>? AND r.mid=? AND r.seen=0 AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=r.mid) AND s.uid NOT IN (SELECT uid FROM disabled_accounts)",(r["endpoint"],r["session"],now(),mid)).fetchone()
                     count=unread_count(c,r["uid"]) if active else 0
                 if not active: continue
                 try:
@@ -201,7 +230,7 @@ def require(ok,status=400,message="Dados inválidos"):
 def integer(value, minimum=0):
     require(type(value) is int and value>=minimum and value<2**63)
     return value
-def message_rows(c,uid,target,query=None,anchor=None,newer=False):
+def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,limit=None):
     if target==0:
         where="m.target=0 AND (m.sender=? OR r.uid=?)"
         args=(uid,uid)
@@ -209,21 +238,26 @@ def message_rows(c,uid,target,query=None,anchor=None,newer=False):
         where="((m.sender=? AND m.target=?) OR (m.sender=? AND m.target=?))"
         args=(uid,target,target,uid)
     if query is not None:
-        where=f"({where}) AND instr(casefold(m.body),casefold(?))>0"
+        where=f"({where}) AND instr(casefold(m.body),casefold(?))>0 AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)"
         args=(*args,query)
     if anchor is not None:
         where=f"({where}) AND m.id {'>' if newer else '<='} ?"
         args=(*args,anchor)
+    if before is not None:
+        where=f"({where}) AND m.id < ?"
+        args=(*args,before)
     order="ASC" if newer else "DESC"
-    limit=50 if anchor is not None else 100
+    if limit is None: limit=50 if (anchor is not None or before is not None) else 100
     rows=c.execute(f"""SELECT m.*,a.name AS sender_name,
       (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
+      EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id) AS recipients,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND delivered>0) AS delivered,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND seen>0) AS seen,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND replied>0) AS replied,
       COALESCE(r.replied,0) AS my_replied,
       (SELECT CASE
+          WHEN EXISTS(SELECT 1 FROM deleted_messages pd WHERE pd.mid=p.id) THEN ?
           WHEN EXISTS(SELECT 1 FROM attachments pa WHERE pa.mid=p.id AND pa.kind='image') AND p.body!='📷 Imagem'
           THEN '📷 ' || substr(p.body,1,158)
           ELSE substr(p.body,1,160)
@@ -231,8 +265,18 @@ def message_rows(c,uid,target,query=None,anchor=None,newer=False):
         FROM messages p WHERE p.id=m.reply AND
         (p.sender=? OR EXISTS(SELECT 1 FROM receipts pr WHERE pr.mid=p.id AND pr.uid=?))) AS reply_preview
       FROM messages m JOIN accounts a ON a.id=m.sender LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
-      WHERE {where} ORDER BY m.id {order} LIMIT {limit}""",(uid,uid,uid,*args)).fetchall()
-    return [dict(r) for r in (rows if newer else reversed(rows))]
+      WHERE {where} ORDER BY m.id {order} LIMIT {limit}""",(DELETED_BODY,uid,uid,uid,*args)).fetchall()
+    items=[dict(r) for r in (rows if newer else reversed(rows))]
+    rx=reactions_for_messages(c,[item["id"] for item in items],uid)
+    for item in items:
+        item["deleted"]=bool(item["deleted"])
+        item["reactions"]=rx.get(item["id"],[])
+    return items
+def message_page(c,uid,target,anchor=None,before=None,page_size=100):
+    raw=message_rows(c,uid,target,anchor=anchor,before=before,limit=page_size+1)
+    has_more=len(raw)>page_size
+    if has_more: raw=raw[-page_size:]
+    return raw,has_more
 def conversations(c,uid):
     contacts=[{"id":0,"name":"Família"}]+[dict(r) for r in c.execute("SELECT id,name FROM accounts WHERE id!=? AND id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY name",(uid,))]
     for contact in contacts:
@@ -244,13 +288,16 @@ def conversations(c,uid):
             where="((m.sender=? AND m.target=?) OR (m.sender=? AND m.target=?))"
             args=(uid,target,target,uid)
         row=c.execute(f"""SELECT m.id,m.body,m.created,m.sender,a.name AS sender_name,
-            (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind
+            (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
+            EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
             FROM messages m JOIN accounts a ON a.id=m.sender
             LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
             WHERE {where} ORDER BY m.id DESC LIMIT 1""",(uid,*args)).fetchone()
         unread=c.execute(f"""SELECT COUNT(*) FROM messages m JOIN receipts r ON r.mid=m.id AND r.uid=?
-            WHERE ({where}) AND r.seen=0""",(uid,*args)).fetchone()[0]
-        contact.update({"last":dict(row) if row else None,"unread":unread})
+            WHERE ({where}) AND r.seen=0 AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)""",(uid,*args)).fetchone()[0]
+        last=dict(row) if row else None
+        if last is not None: last["deleted"]=bool(last["deleted"])
+        contact.update({"last":last,"unread":unread})
     return sorted(contacts,key=lambda x:(-(x["last"]["id"] if x["last"] else 0),x["id"]!=0,x["name"].lower()))
 class Handler(BaseHTTPRequestHandler):
     protocol_version="HTTP/1.0"
@@ -401,7 +448,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.auth(c)
                         rows=c.execute("""SELECT m.id,m.sender,m.target,m.body,m.important,a.name AS sender_name
                             FROM receipts r JOIN messages m ON m.id=r.mid JOIN accounts a ON a.id=m.sender
-                            WHERE r.uid=? AND m.id>? ORDER BY m.id LIMIT 50""",(uid,after)).fetchall()
+                            WHERE r.uid=? AND m.id>? AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) ORDER BY m.id LIMIT 50""",(uid,after)).fetchall()
                         if rows or time.monotonic()>=deadline:
                             return self.send_json(200,{"events":[dict(r) for r in rows]})
                     with WAKE: WAKE.wait(timeout=min(1,max(0,deadline-time.monotonic())))
@@ -501,6 +548,7 @@ class Handler(BaseHTTPRequestHandler):
                     rows=c.execute("""SELECT m.id,m.sender,m.target,m.body,m.important,a.name AS sender_name
                         FROM receipts r JOIN messages m ON m.id=r.mid JOIN accounts a ON a.id=m.sender
                         WHERE r.uid=? AND r.replied=0 AND m.important=1 AND m.created>=?
+                        AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)
                         AND m.sender NOT IN (SELECT uid FROM disabled_accounts)
                         ORDER BY m.id DESC LIMIT 50""",(uid,now()-86400)).fetchall()
                     result={"pending":[dict(r) for r in rows]}
@@ -513,7 +561,7 @@ class Handler(BaseHTTPRequestHandler):
                         EXISTS(SELECT 1 FROM disabled_accounts d WHERE d.uid=r.uid) AS disabled
                         FROM messages m JOIN receipts r ON r.mid=m.id
                         JOIN accounts a ON a.id=m.sender JOIN accounts b ON b.id=r.uid
-                        WHERE m.important=1 AND {}=?
+                        WHERE m.important=1 AND {}=? AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)
                         ORDER BY (r.replied>0),m.id DESC,r.uid LIMIT 100"""
                     sent=c.execute(query.format("m.sender"),(uid,)).fetchall()
                     received=c.execute(query.format("r.uid"),(uid,)).fetchall()
@@ -521,7 +569,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif path=="/v1/media" and method=="POST":
                     mid=integer(data.get("id"),1)
                     row=c.execute("""SELECT a.kind,a.content FROM attachments a JOIN messages m ON m.id=a.mid
-                        WHERE a.mid=? AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts WHERE mid=m.id AND uid=?))""",(mid,uid,uid)).fetchone()
+                        WHERE a.mid=? AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)
+                        AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts WHERE mid=m.id AND uid=?))""",(mid,uid,uid)).fetchone()
                     require(row is not None,404,"Mídia indisponível")
                     result={"kind":row["kind"],"data":base64.b64encode(row["content"]).decode("ascii")}
                 elif path=="/v1/search" and method=="POST":
@@ -534,13 +583,59 @@ class Handler(BaseHTTPRequestHandler):
                     require(target!=uid)
                     if target: require(c.execute("SELECT id FROM accounts WHERE id=?",(target,)).fetchone() is not None,404,"Contato não encontrado")
                     anchor=data.get("anchor")
-                    if anchor is None:
-                        result={"messages":message_rows(c,uid,target)}
+                    before=data.get("before")
+                    require(not (anchor is not None and before is not None),400,"Parâmetros inválidos")
+                    if before is not None:
+                        before=integer(before,1)
+                        msgs,has_more=message_page(c,uid,target,before=before,page_size=50)
+                        result={"messages":msgs,"has_more":has_more}
+                    elif anchor is None:
+                        msgs,has_more=message_page(c,uid,target,page_size=100)
+                        result={"messages":msgs,"has_more":has_more}
                     else:
                         anchor=integer(anchor,1)
-                        older=message_rows(c,uid,target,anchor=anchor)
+                        older,has_more=message_page(c,uid,target,anchor=anchor,page_size=50)
                         require(older and older[-1]["id"]==anchor,404,"Mensagem indisponível nesta conversa")
-                        result={"messages":older+message_rows(c,uid,target,anchor=anchor,newer=True)}
+                        result={"messages":older+message_rows(c,uid,target,anchor=anchor,newer=True,limit=50),"has_more":has_more}
+                elif path=="/v1/react" and method=="POST":
+                    require(allow("react:"+str(uid),120,60),429,"Muitas solicitações")
+                    mid=integer(data.get("id"),1)
+                    emoji=data.get("emoji")
+                    require(emoji is None or isinstance(emoji,str),400,"Reação inválida")
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    msg=c.execute("""SELECT m.id,EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
+                        FROM messages m WHERE m.id=? AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts r WHERE r.mid=m.id AND r.uid=?))""",(mid,uid,uid)).fetchone()
+                    require(msg is not None,404,"Mensagem indisponível")
+                    require(not msg["deleted"],409,"Mensagem apagada")
+                    cleaned="" if emoji is None else normalize_reaction(emoji)
+                    if not cleaned:
+                        c.execute("DELETE FROM reactions WHERE mid=? AND uid=?",(mid,uid))
+                    else:
+                        require(cleaned in REACTION_ORDER,400,"Reação inválida")
+                        existing=c.execute("SELECT emoji FROM reactions WHERE mid=? AND uid=?",(mid,uid)).fetchone()
+                        if existing is not None and existing["emoji"]==cleaned:
+                            c.execute("DELETE FROM reactions WHERE mid=? AND uid=?",(mid,uid))
+                        else:
+                            c.execute("INSERT INTO reactions(mid,uid,emoji,created) VALUES(?,?,?,?) ON CONFLICT(mid,uid) DO UPDATE SET emoji=excluded.emoji,created=excluded.created",(mid,uid,cleaned,now()))
+                    result={"ok":True,"id":mid,"reactions":reactions_for_messages(c,[mid],uid).get(mid,[])}
+                elif path=="/v1/delete" and method=="POST":
+                    require(allow("delete:"+str(uid),40,60),429,"Muitas solicitações")
+                    mid=integer(data.get("id"),1)
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    msg=c.execute("""SELECT m.id,m.sender,EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
+                        FROM messages m WHERE m.id=? AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts r WHERE r.mid=m.id AND r.uid=?))""",(mid,uid,uid)).fetchone()
+                    require(msg is not None,404,"Mensagem não encontrada")
+                    require(msg["sender"]==uid,403,"Você só pode apagar suas próprias mensagens")
+                    if not msg["deleted"]:
+                        ts=now()
+                        c.execute("INSERT INTO deleted_messages(mid,deleted_at) VALUES(?,?)",(mid,ts))
+                        c.execute("UPDATE messages SET body=?,important=0 WHERE id=?",(DELETED_BODY,mid))
+                        c.execute("UPDATE receipts SET delivered=MAX(delivered,?),seen=MAX(seen,?) WHERE mid=?",(ts,ts,mid))
+                        c.execute("DELETE FROM attachments WHERE mid=?",(mid,))
+                        c.execute("DELETE FROM reactions WHERE mid=?",(mid,))
+                    result={"ok":True,"id":mid,"deleted":True}
                 elif path=="/v1/ack" and method=="POST":
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
@@ -589,17 +684,24 @@ class Handler(BaseHTTPRequestHandler):
                     if reply is not None: integer(reply,1)
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
-                    previous=c.execute("""SELECT m.id,m.target,m.body,m.important,m.reply,a.kind,a.content
+                    previous=c.execute("""SELECT m.id,m.target,m.body,m.important,m.reply,a.kind,a.content,
+                        EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
                         FROM messages m LEFT JOIN attachments a ON a.mid=m.id WHERE m.sender=? AND m.client_id=?""",(uid,client)).fetchone()
                     if previous is not None:
+                        if previous["deleted"]:
+                            require((previous["target"],previous["reply"])==(target,reply),409,"Identificador de envio já utilizado")
+                            return self.send_json(200,{"id":previous["id"]})
                         require((previous["target"],previous["body"],previous["important"],previous["reply"],previous["kind"],previous["content"])==
                                 (target,body.strip(),int(important),reply,kind,attachment),409,"Identificador de envio já utilizado")
                         return self.send_json(200,{"id":previous["id"]})
                     recipients=[r[0] for r in c.execute("SELECT id FROM accounts WHERE id!=? AND (?=0 OR id=?) AND id NOT IN (SELECT uid FROM disabled_accounts)",(uid,target,target))]
                     require(bool(recipients),404,"Nenhum destinatário")
                     if reply is not None:
-                        parent=c.execute("SELECT m.sender,m.target,m.important,r.replied FROM messages m JOIN receipts r ON r.mid=m.id WHERE r.uid=? AND m.id=?",(uid,reply)).fetchone()
+                        parent=c.execute("""SELECT m.sender,m.target,m.important,r.replied,
+                            EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
+                            FROM messages m JOIN receipts r ON r.mid=m.id WHERE r.uid=? AND m.id=?""",(uid,reply)).fetchone()
                         require(parent is not None and (parent["target"]==0 and target==0 or parent["target"]==uid and target==parent["sender"]),403,"Resposta inválida")
+                        require(not parent["deleted"],409,"A mensagem citada foi apagada")
                     if quick:
                         require(reply is not None and parent["important"]==1 and not important and kind is None and body.strip() in ("Estou bem 👍","OK 👍","Já vou","Estou ocupado"),400,"Resposta rápida inválida")
                     if quick: require(parent["replied"]==0,409,"Este pedido já foi respondido")

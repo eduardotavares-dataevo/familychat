@@ -37,6 +37,24 @@ public final class ChatPresentationTest {
         expect(ChatPresentation.conversationPreview("image","Bolo pronto",false,true,"Ana").equals("Ana: 📷 Bolo pronto"));
         expect(ChatPresentation.conversationPreview("audio","🎤 Mensagem de voz",false,true,"Ana").equals("Ana: 🎤 Mensagem de voz"));
         expect(ChatPresentation.conversationPreview("","Oi!",true,false,"Ana").equals("Você: Oi!"));
-        System.out.println("ChatPresentation: 34 assertions passed");
+        expect(ChatPresentation.REACTION_EMOJIS.length==6);
+        expect(ChatPresentation.REACTION_LABELS.length==6);
+        expect(ChatPresentation.isReactionAllowed("👍"));
+        expect(ChatPresentation.isReactionAllowed("❤️"));
+        expect(ChatPresentation.isReactionAllowed("\u2764"));
+        expect(!ChatPresentation.isReactionAllowed("🔥"));
+        expect(!ChatPresentation.isReactionAllowed(""));
+        expect(!ChatPresentation.isReactionAllowed(null));
+        expect(ChatPresentation.normalizeReaction("\u2764").equals("❤️"));
+        expect(ChatPresentation.copyableText(true,"","Texto").isEmpty());
+        expect(ChatPresentation.copyableText(false,"audio","🎤 Mensagem de voz").isEmpty());
+        expect(ChatPresentation.copyableText(false,"image","📷 Imagem").isEmpty());
+        expect(ChatPresentation.copyableText(false,"image","  Foto legal  ").equals("Foto legal"));
+        expect(ChatPresentation.copyableText(false,"","  Olá família  ").equals("Olá família"));
+        expect(ChatPresentation.formatReactionSummary("👍",new String[]{"Ana","Bruno"}).equals("👍 Ana, Bruno"));
+        expect(ChatPresentation.formatReactionSummary("👍",new String[]{}).isEmpty());
+        expect(ChatPresentation.mergeWindowStart(120,500)==0);
+        expect(ChatPresentation.mergeWindowStart(540,500)==40);
+        System.out.println("ChatPresentation: 52 assertions passed");
     }
 }

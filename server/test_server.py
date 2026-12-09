@@ -512,4 +512,147 @@ class FamilyChatTest(unittest.TestCase):
         self.assertEqual(self.call("/v1/send",{"target":b,"body":"","caption":123,"client_id":"cap-aud-002","media_kind":"audio","media":audio},ta)[0],400)
         self.assertEqual(self.call("/v1/send",{"target":b,"body":"","caption":"","client_id":"cap-aud-003","media_kind":"audio","media":audio},ta)[0],200)
 
+    def test_reactions_allowlist_toggle_ordering_and_access(self):
+        a,ta=self.account("rx-a@example.com","Ana")
+        b,tb=self.account("rx-b@example.com","Bruno")
+        c,tc=self.account("rx-c@example.com","Carla")
+        mid=self.call("/v1/send",{"target":b,"body":"Oi","client_id":"rx-msg-001"},ta)[1]["id"]
+        # Non-participant gets 404; invalid emoji gets 400
+        self.assertEqual(self.call("/v1/react",{"id":mid,"emoji":"👍"},tc)[0],404)
+        self.assertEqual(self.call("/v1/react",{"id":mid,"emoji":"🔥"},tb)[0],400)
+        self.assertEqual(self.call("/v1/react",{"id":mid,"emoji":123},tb)[0],400)
+        # Normalization of U+2764 without VS16 -> ❤️
+        st,r=self.call("/v1/react",{"id":mid,"emoji":"\u2764"},tb)
+        self.assertEqual(st,200)
+        self.assertEqual(r["reactions"],[{"emoji":"❤️","count":1,"mine":True,"names":["Bruno"]}])
+        # Replace reaction for same user
+        st,r=self.call("/v1/react",{"id":mid,"emoji":"😂"},tb)
+        self.assertEqual(st,200)
+        self.assertEqual(r["reactions"],[{"emoji":"😂","count":1,"mine":True,"names":["Bruno"]}])
+        # Deterministic ordering: (-count, REACTION_ORDER)
+        st,r=self.call("/v1/react",{"id":mid,"emoji":"👍"},ta)
+        self.assertEqual(st,200)
+        self.assertEqual([x["emoji"] for x in r["reactions"]],["👍","😂"])
+        self.assertTrue(r["reactions"][0]["mine"])
+        self.assertFalse(r["reactions"][1]["mine"])
+        # Toggle off by sending same emoji again
+        st,r=self.call("/v1/react",{"id":mid,"emoji":"👍"},ta)
+        self.assertEqual(st,200)
+        self.assertEqual([x["emoji"] for x in r["reactions"]],["😂"])
+        # Remove via None / empty string
+        st,r=self.call("/v1/react",{"id":mid,"emoji":""},tb)
+        self.assertEqual(st,200)
+        self.assertEqual(r["reactions"],[])
+        self.call("/v1/react",{"id":mid,"emoji":"🙏"},ta)
+        st,r=self.call("/v1/react",{"id":mid,"emoji":None},ta)
+        self.assertEqual(st,200)
+        self.assertEqual(r["reactions"],[])
+        # Reacting to deleted message returns 409
+        self.assertEqual(self.call("/v1/delete",{"id":mid},ta)[0],200)
+        self.assertEqual(self.call("/v1/react",{"id":mid,"emoji":"👍"},tb)[0],409)
+
+    def test_soft_delete_effects_and_idempotency(self):
+        import base64
+        a,ta=self.account("del-a@example.com","Ana")
+        b,tb=self.account("del-b@example.com","Bruno")
+        c,tc=self.account("del-c@example.com","Carla")
+        jpeg=base64.b64encode(b"\xff\xd8\xffdelete-me\xff\xd9").decode()
+        payload={"target":b,"body":"","caption":"Segredo foto","important":True,"client_id":"del-img-001","media_kind":"image","media":jpeg}
+        mid=self.call("/v1/send",payload,ta)[1]["id"]
+        self.assertEqual(self.call("/v1/react",{"id":mid,"emoji":"👍"},tb)[0],200)
+        rep=self.call("/v1/send",{"target":a,"body":"Vi a foto","reply":mid,"client_id":"del-rep-001"},tb)[1]["id"]
+        # Third-party 404, recipient 403
+        self.assertEqual(self.call("/v1/delete",{"id":mid},tc)[0],404)
+        self.assertEqual(self.call("/v1/delete",{"id":mid},tb)[0],403)
+        # Send another unread important message to verify unread & pending-replies drop on delete
+        mid2=self.call("/v1/send",{"target":b,"body":"Urgente","important":True,"client_id":"del-imp-002"},ta)[1]["id"]
+        self.assertEqual(self.call("/v1/unread",token=tb)[1]["unread"],1)
+        self.assertEqual(self.call("/v1/delete",{"id":mid},ta),(200,{"ok":True,"id":mid,"deleted":True}))
+        # Idempotent delete
+        self.assertEqual(self.call("/v1/delete",{"id":mid},ta),(200,{"ok":True,"id":mid,"deleted":True}))
+        self.assertEqual(self.call("/v1/delete",{"id":mid2},ta)[0],200)
+        # /v1/events excludes deleted messages (send a live message after mid2 so /v1/events returns immediately)
+        live=self.call("/v1/send",{"target":b,"body":"Viva","client_id":"del-live-003"},ta)[1]["id"]
+        ev=self.call(f"/v1/events?after={rep}",token=tb)[1]["events"]
+        self.assertEqual([e["id"] for e in ev],[live])
+        self.assertEqual(self.call("/v1/ack",{"ids":[live],"seen":True},tb)[0],200)
+        # Unread, pending-replies, reply-requests, search, media exclude deleted
+        self.assertEqual(self.call("/v1/unread",token=tb)[1]["unread"],0)
+        self.assertEqual(self.call("/v1/pending-replies",token=tb)[1]["pending"],[])
+        self.assertEqual(self.call("/v1/reply-requests",token=ta)[1]["sent"],[])
+        self.assertEqual(self.call("/v1/media",{"id":mid},ta)[0],404)
+        self.assertEqual(self.call("/v1/media",{"id":mid},tb)[0],404)
+        self.assertEqual(self.call("/v1/search",{"target":a,"query":"Segredo"},tb)[1]["messages"],[])
+        self.assertEqual(self.call("/v1/search",{"target":a,"query":"apagada"},tb)[1]["messages"],[])
+        with server.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM attachments WHERE mid=?",(mid,)).fetchone()[0],0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM reactions WHERE mid=?",(mid,)).fetchone()[0],0)
+        # History shows deleted flag, body, empty reactions, and updated reply_preview
+        hist=self.call("/v1/history",{"target":a},tb)[1]["messages"]
+        m_del=next(m for m in hist if m["id"]==mid)
+        m_rep=next(m for m in hist if m["id"]==rep)
+        self.assertTrue(m_del["deleted"])
+        self.assertEqual(m_del["body"],"Mensagem apagada")
+        self.assertEqual(m_del["reactions"],[])
+        self.assertEqual(m_rep["reply_preview"],"Mensagem apagada")
+        # Delete the latest message too so conversations().last reflects deleted == True
+        self.assertEqual(self.call("/v1/delete",{"id":live},ta)[0],200)
+        convs=self.call("/v1/conversations",token=tb)[1]["conversations"]
+        direct=next(x for x in convs if x["id"]==a)
+        self.assertTrue(direct["last"]["deleted"])
+        self.assertEqual(direct["last"]["body"],"Mensagem apagada")
+        self.assertEqual(direct["unread"],0)
+        # Replying to deleted message returns 409 (normal & quick_reply)
+        self.assertEqual(self.call("/v1/send",{"target":a,"body":"Tarde","reply":mid,"client_id":"del-late-001"},tb)[0],409)
+        self.assertEqual(self.call("/v1/send",{"target":a,"body":"OK 👍","reply":mid2,"quick_reply":True,"client_id":"del-late-002"},tb)[0],409)
+        # Idempotent retry of deleted client_id does not resurrect; mismatch returns 409
+        self.assertEqual(self.call("/v1/send",payload,ta),(200,{"id":mid}))
+        self.assertEqual(self.call("/v1/send",dict(payload,target=0),ta)[0],409)
+        with server.db() as conn:
+            self.assertEqual(conn.execute("SELECT body FROM messages WHERE id=?",(mid,)).fetchone()[0],"Mensagem apagada")
+
+    def test_history_pagination_before_and_backup_with_new_tables(self):
+        from backup import verified_backup
+        import sqlite3
+        from contextlib import closing
+        a,ta=self.account("pag-a@example.com","Ana")
+        b,tb=self.account("pag-b@example.com","Bruno")
+        c,tc=self.account("pag-c@example.com","Carla")
+        with server.db() as conn:
+            ids=[]
+            for i in range(130):
+                mid=conn.execute("INSERT INTO messages(sender,target,body,important,created,client_id) VALUES(?,?,?,?,?,?)",
+                    (a,b,f"msg-{i}",0,server.now(),f"pag-msg-{i:03d}")).lastrowid
+                conn.execute("INSERT INTO receipts(mid,uid) VALUES(?,?)",(mid,b))
+                ids.append(mid)
+        # Recent returns 100 and has_more=True
+        st,r=self.call("/v1/history",{"target":a},tb)
+        self.assertEqual(st,200)
+        self.assertTrue(r["has_more"])
+        self.assertEqual([m["id"] for m in r["messages"]],ids[30:])
+        # Before returns remaining 30 and has_more=False
+        st,r2=self.call("/v1/history",{"target":a,"before":ids[30]},tb)
+        self.assertEqual(st,200)
+        self.assertFalse(r2["has_more"])
+        self.assertEqual([m["id"] for m in r2["messages"]],ids[:30])
+        # Anchor + before simultaneously -> 400
+        self.assertEqual(self.call("/v1/history",{"target":a,"anchor":ids[60],"before":ids[30]},tb)[0],400)
+        # Anchor has_more check
+        st,r3=self.call("/v1/history",{"target":a,"anchor":ids[60]},tb)
+        self.assertEqual(st,200)
+        self.assertTrue(r3["has_more"])
+        # Isolation: third-party sees nothing with before
+        st,r4=self.call("/v1/history",{"target":a,"before":ids[30]},tc)
+        self.assertEqual(st,200)
+        self.assertEqual(r4["messages"],[])
+        self.assertFalse(r4["has_more"])
+        # Verified backup preserves reactions and deleted_messages
+        self.assertEqual(self.call("/v1/react",{"id":ids[-1],"emoji":"❤️"},tb)[0],200)
+        self.assertEqual(self.call("/v1/delete",{"id":ids[-2]},ta)[0],200)
+        folder=Path(self.tmp.name)/"snapshots-v120"
+        snap=verified_backup(server.DB,folder,retention=2)
+        with closing(sqlite3.connect(snap)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM reactions").fetchone()[0],1)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM deleted_messages").fetchone()[0],1)
+
 if __name__=="__main__": unittest.main()
