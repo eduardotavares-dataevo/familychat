@@ -40,6 +40,30 @@ final class ChatPresentation {
         if(maxCount<=0||totalCount<=maxCount)return 0;
         return totalCount-maxCount;
     }
+    static String replyAuthorLabel(boolean own,String senderName){
+        if(own)return "Você";
+        String clean=senderName==null?"":senderName.trim();
+        return clean.isEmpty()?"Mensagem":clean;
+    }
+    static String replySnippet(String mediaKind,String body){
+        if("image".equals(mediaKind)){
+            String cap=imageCaption(body);
+            if(cap.isEmpty())return "📷 Imagem";
+            String single="📷 "+cap.replace("\r\n"," ").replace('\n',' ').replace('\r',' ').trim();
+            return single.length()>160?single.substring(0,159)+"…":single;
+        }
+        if("audio".equals(mediaKind))return "🎤 Mensagem de voz";
+        String clean=body==null?"":body.replace("\r\n"," ").replace('\n',' ').replace('\r',' ').trim();
+        return clean.length()>160?clean.substring(0,159)+"…":clean;
+    }
+    static boolean shouldStartSwipeReply(float dx,float dy,float touchSlop){
+        return dx>touchSlop&&dx>Math.abs(dy)*1.5f;
+    }
+    static float swipeTranslation(float rawDx,float triggerPx,float maxDragPx){
+        if(rawDx<=0f)return 0f;
+        if(rawDx<=triggerPx)return rawDx;
+        return Math.min(maxDragPx,triggerPx+(rawDx-triggerPx)*0.25f);
+    }
     static String initials(String name){
         String clean=name==null?"":name.trim();
         if(clean.isEmpty())return "?";

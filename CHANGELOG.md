@@ -2,6 +2,20 @@
 
 Este histórico resume as melhorias e correções de cada versão publicada. Os detalhes técnicos de testes e implantação estão em [docs/OPERACAO.md](docs/OPERACAO.md).
 
+## [1.3.0] - 2026-12-09
+
+- **Novidades (Responder qualquer mensagem — estilo WhatsApp no Android e no PWA):**
+  - Agora é possível responder a qualquer mensagem não apagada da conversa, incluindo suas próprias mensagens, tanto em conversas individuais quanto no grupo Família.
+  - Gesto de deslizar para a direita (swipe-to-reply) nas bolhas de mensagem no Android (com indicador circular `↩` e retorno tátil) e em telas de toque no PWA (com proteção de borda para não conflitar com o gesto de voltar do Safari iOS), além de botão discreto `↩` no cabeçalho da bolha no PWA e opção **Responder** liberada no menu de ações de qualquer bolha em ambas as plataformas.
+  - Nova barra de prévia da resposta acima do campo de envio no Android e no PWA com faixa lateral em destaque, nome do autor (`Você` ou remetente), prévia do texto/foto/áudio clicável para pular à mensagem citada e botão explícito `×` para cancelar.
+  - Citações dentro das bolhas agora exibem o nome de quem enviou a mensagem citada acima da prévia, preservando o salto clicável até a mensagem original e o isolamento histórico para membros novos no grupo.
+  - Na tela **Solicitações de resposta** do PWA, o botão **Responder** dos pedidos pendentes agora abre a conversa já com o pedido selecionado na barra de resposta, alinhado ao Android.
+- **Correções e melhorias:**
+  - Limpeza automática da barra de resposta caso a mensagem citada seja apagada (localmente ou detectada na atualização periódica de 4 segundos), evitando tentativas de envio vinculadas a mensagens removidas.
+  - Preservado o comportamento das respostas rápidas (`quick_reply`) restrito a solicitações de resposta recebidas e mantidos intactos o esquema SQLite, a retrocompatibilidade com versões anteriores e as permissões do Android.
+- **Validação:** 22 testes Python (incluindo auto-resposta, isolamento entre conversas e de membros novos, metadados de citação e verificação de backup/chaves estrangeiras), testes de Service Worker (`familychat-shell-130`) e verificação estática de CSP estrita, 101 verificações Java (`ReminderPolicyTest`, `SyncPolicyTest`, `ChatPresentationTest`), sintaxe JavaScript, validação ponta a ponta no navegador com banco isolado sob CSP estrita (auto-resposta, swipe com guarda de borda, barra de prévia, citação clicável, tela de pedidos e limpeza automática ao apagar, 0 erros JS/CSP/HTTP), compilação e lint de release (0 erros); APK assinado com o certificado original, backup pré-publicação verificado e todos os arquivos publicados conferidos byte a byte via HTTPS.
+- **Limitações e pendências:** validação física em iPhone/Safari e Android (deslizar para responder, reações, exclusão, paginação, zoom, salvar fotos, gravação M4A, Web Push, emblema e cartão central) pendente; criptografia ponta a ponta ainda não implementada.
+
 ## [1.2.0] - 2026-12-09
 
 - **Novidades (Interação e navegação na conversa — Android e PWA):**

@@ -22,8 +22,8 @@ from urllib.parse import urlsplit, parse_qs
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "1.2.0"
-VERSION_CODE = 120
+VERSION = "1.3.0"
+VERSION_CODE = 130
 REACTION_EMOJIS = ("👍", "❤️", "😂", "😮", "😢", "🙏")
 REACTION_ORDER = {e: i for i, e in enumerate(REACTION_EMOJIS)}
 DELETED_BODY = "Mensagem apagada"
@@ -256,15 +256,18 @@ def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,lim
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND seen>0) AS seen,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND replied>0) AS replied,
       COALESCE(r.replied,0) AS my_replied,
-      (SELECT CASE
+      p.sender AS reply_sender,
+      pa_acc.name AS reply_sender_name,
+      CASE
+          WHEN p.id IS NULL THEN NULL
           WHEN EXISTS(SELECT 1 FROM deleted_messages pd WHERE pd.mid=p.id) THEN ?
           WHEN EXISTS(SELECT 1 FROM attachments pa WHERE pa.mid=p.id AND pa.kind='image') AND p.body!='📷 Imagem'
           THEN '📷 ' || substr(p.body,1,158)
           ELSE substr(p.body,1,160)
-        END
-        FROM messages p WHERE p.id=m.reply AND
-        (p.sender=? OR EXISTS(SELECT 1 FROM receipts pr WHERE pr.mid=p.id AND pr.uid=?))) AS reply_preview
+      END AS reply_preview
       FROM messages m JOIN accounts a ON a.id=m.sender LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
+      LEFT JOIN messages p ON p.id=m.reply AND (p.sender=? OR EXISTS(SELECT 1 FROM receipts pr WHERE pr.mid=p.id AND pr.uid=?))
+      LEFT JOIN accounts pa_acc ON pa_acc.id=p.sender
       WHERE {where} ORDER BY m.id {order} LIMIT {limit}""",(DELETED_BODY,uid,uid,uid,*args)).fetchall()
     items=[dict(r) for r in (rows if newer else reversed(rows))]
     rx=reactions_for_messages(c,[item["id"] for item in items],uid)
@@ -696,14 +699,19 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(200,{"id":previous["id"]})
                     recipients=[r[0] for r in c.execute("SELECT id FROM accounts WHERE id!=? AND (?=0 OR id=?) AND id NOT IN (SELECT uid FROM disabled_accounts)",(uid,target,target))]
                     require(bool(recipients),404,"Nenhum destinatário")
+                    parent=None
                     if reply is not None:
-                        parent=c.execute("""SELECT m.sender,m.target,m.important,r.replied,
+                        parent=c.execute("""SELECT m.sender,m.target,m.important,r.uid AS receipt_uid,r.replied,
                             EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
-                            FROM messages m JOIN receipts r ON r.mid=m.id WHERE r.uid=? AND m.id=?""",(uid,reply)).fetchone()
-                        require(parent is not None and (parent["target"]==0 and target==0 or parent["target"]==uid and target==parent["sender"]),403,"Resposta inválida")
+                            FROM messages m LEFT JOIN receipts r ON r.mid=m.id AND r.uid=? WHERE m.id=?""",(uid,reply)).fetchone()
+                        same_chat=(parent is not None and (
+                            (target==0 and parent["target"]==0) or
+                            (target!=0 and ((parent["sender"]==uid and parent["target"]==target) or (parent["sender"]==target and parent["target"]==uid)))
+                        ))
+                        require(parent is not None and (parent["sender"]==uid or parent["receipt_uid"] is not None) and same_chat,403,"Resposta inválida")
                         require(not parent["deleted"],409,"A mensagem citada foi apagada")
                     if quick:
-                        require(reply is not None and parent["important"]==1 and not important and kind is None and body.strip() in ("Estou bem 👍","OK 👍","Já vou","Estou ocupado"),400,"Resposta rápida inválida")
+                        require(reply is not None and parent["sender"]!=uid and parent["receipt_uid"] is not None and parent["important"]==1 and not important and kind is None and body.strip() in ("Estou bem 👍","OK 👍","Já vou","Estou ocupado"),400,"Resposta rápida inválida")
                     if quick: require(parent["replied"]==0,409,"Este pedido já foi respondido")
                     if attachment is not None:
                         used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
@@ -711,7 +719,7 @@ class Handler(BaseHTTPRequestHandler):
                     mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,?,?,?,?)",(uid,target,body.strip(),int(important),reply,now(),client)).lastrowid
                     if attachment is not None: c.execute("INSERT INTO attachments VALUES(?,?,?)",(mid,kind,attachment))
                     c.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)",[(mid,r) for r in recipients])
-                    if reply is not None: c.execute("UPDATE receipts SET replied=CASE WHEN replied=0 THEN ? ELSE replied END,seen=MAX(seen,?),delivered=MAX(delivered,?) WHERE uid=? AND mid=?",(now(),now(),now(),uid,reply))
+                    if reply is not None and parent["sender"]!=uid: c.execute("UPDATE receipts SET replied=CASE WHEN replied=0 THEN ? ELSE replied END,seen=MAX(seen,?),delivered=MAX(delivered,?) WHERE uid=? AND mid=?",(now(),now(),now(),uid,reply))
                     result={"id":mid}
                 elif path=="/v1/logout" and method=="POST":
                     c.execute("BEGIN IMMEDIATE")

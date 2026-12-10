@@ -655,4 +655,69 @@ class FamilyChatTest(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM reactions").fetchone()[0],1)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM deleted_messages").fetchone()[0],1)
 
+    def test_reply_any_message_self_isolation_and_metadata(self):
+        a,ta=self.account("rep-a@example.com","Ana")
+        b,tb=self.account("rep-b@example.com","Bruno")
+        c,tc=self.account("rep-c@example.com","Carla")
+        # 1) Auto-resposta em conversa privada e no grupo Família (200) sem criar/alterar receipts do remetente
+        st,priv_orig=self.call("/v1/send",{"target":b,"body":"Lembrete privado","important":True,"client_id":"rep-priv-orig-1"},ta)
+        self.assertEqual(st,200)
+        st,priv_self=self.call("/v1/send",{"target":b,"body":"Complemento privado","reply":priv_orig["id"],"client_id":"rep-priv-self-1"},ta)
+        self.assertEqual(st,200)
+        st,grp_orig=self.call("/v1/send",{"target":0,"body":"Aviso da família","important":True,"client_id":"rep-grp-orig-1"},ta)
+        self.assertEqual(st,200)
+        st,grp_self=self.call("/v1/send",{"target":0,"body":"Detalhe no grupo","reply":grp_orig["id"],"client_id":"rep-grp-self-1"},ta)
+        self.assertEqual(st,200)
+        # Resposta normal de Bruno para Ana
+        st,priv_norm=self.call("/v1/send",{"target":a,"body":"Entendido!","reply":priv_orig["id"],"client_id":"rep-priv-norm-1"},tb)
+        self.assertEqual(st,200)
+        with server.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM receipts WHERE mid=? AND uid=?",(priv_orig["id"],a)).fetchone()[0],0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM receipts WHERE mid=? AND uid=?",(grp_orig["id"],a)).fetchone()[0],0)
+            self.assertGreater(conn.execute("SELECT replied FROM receipts WHERE mid=? AND uid=?",(priv_orig["id"],b)).fetchone()[0],0)
+        # 2) reply_sender e reply_sender_name em /v1/history e /v1/search (auto-resposta e resposta normal)
+        hist_a=self.call("/v1/history",{"target":b},ta)[1]["messages"]
+        m_self=next(m for m in hist_a if m["id"]==priv_self["id"])
+        m_norm=next(m for m in hist_a if m["id"]==priv_norm["id"])
+        self.assertEqual(m_self["reply_sender"],a)
+        self.assertEqual(m_self["reply_sender_name"],"Ana")
+        self.assertEqual(m_self["reply_preview"],"Lembrete privado")
+        self.assertEqual(m_norm["reply_sender"],a)
+        self.assertEqual(m_norm["reply_sender_name"],"Ana")
+        search_a=self.call("/v1/search",{"target":b,"query":"Complemento"},ta)[1]["messages"]
+        self.assertEqual(len(search_a),1)
+        self.assertEqual(search_a[0]["reply_sender"],a)
+        self.assertEqual(search_a[0]["reply_sender_name"],"Ana")
+        hist_grp=self.call("/v1/history",{"target":0},tb)[1]["messages"]
+        m_grp_self=next(m for m in hist_grp if m["id"]==grp_self["id"])
+        self.assertEqual(m_grp_self["reply_sender"],a)
+        self.assertEqual(m_grp_self["reply_sender_name"],"Ana")
+        # 3) Isolamento histórico: membro novo no grupo não vê reply_sender/reply_sender_name/reply_preview de mensagem anterior e leva 403 ao responder
+        d,td=self.account("rep-d@example.com","Daniel")
+        st,grp_after=self.call("/v1/send",{"target":0,"body":"Citando antiga","reply":grp_orig["id"],"client_id":"rep-grp-after-1"},ta)
+        self.assertEqual(st,200)
+        hist_d=self.call("/v1/history",{"target":0},td)[1]["messages"]
+        m_for_d=next(m for m in hist_d if m["id"]==grp_after["id"])
+        self.assertIsNone(m_for_d["reply_sender"])
+        self.assertIsNone(m_for_d["reply_sender_name"])
+        self.assertIsNone(m_for_d["reply_preview"])
+        self.assertEqual(self.call("/v1/send",{"target":0,"body":"Tentando citar","reply":grp_orig["id"],"client_id":"rep-d-forbid-1"},td)[0],403)
+        # 4) Rejeição 403 em cross-chat e terceiro fora da conversa
+        self.assertEqual(self.call("/v1/send",{"target":0,"body":"Cross 1","reply":priv_orig["id"],"client_id":"rep-cross-1"},ta)[0],403)
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"Cross 2","reply":grp_orig["id"],"client_id":"rep-cross-2"},ta)[0],403)
+        self.assertEqual(self.call("/v1/send",{"target":c,"body":"Cross 3","reply":priv_orig["id"],"client_id":"rep-cross-3"},ta)[0],403)
+        self.assertEqual(self.call("/v1/send",{"target":a,"body":"Third party","reply":priv_orig["id"],"client_id":"rep-cross-4"},tc)[0],403)
+        # 5) Rejeição 409 ao responder própria mensagem apagada ou recebida apagada
+        st,del_own=self.call("/v1/send",{"target":b,"body":"Vou apagar","client_id":"rep-del-own-1"},ta)
+        self.assertEqual(st,200)
+        self.assertEqual(self.call("/v1/delete",{"id":del_own["id"]},ta)[0],200)
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"Respondendo apagada","reply":del_own["id"],"client_id":"rep-del-own-2"},ta)[0],409)
+        self.assertEqual(self.call("/v1/send",{"target":a,"body":"Respondendo apagada","reply":del_own["id"],"client_id":"rep-del-recv-1"},tb)[0],409)
+        # 6) Rejeição 400 em quick_reply para própria mensagem marcada como importante
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"OK 👍","reply":priv_orig["id"],"quick_reply":True,"client_id":"rep-quick-self-1"},ta)[0],400)
+        self.assertEqual(self.call("/v1/send",{"target":0,"body":"OK 👍","reply":grp_orig["id"],"quick_reply":True,"client_id":"rep-quick-self-2"},ta)[0],400)
+        # 7) Idempotência por client_id em auto-resposta (200 no retry idêntico, 409 se divergir)
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"Complemento privado","reply":priv_orig["id"],"client_id":"rep-priv-self-1"},ta),(200,{"id":priv_self["id"]}))
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"Outro texto","reply":priv_orig["id"],"client_id":"rep-priv-self-1"},ta)[0],409)
+
 if __name__=="__main__": unittest.main()

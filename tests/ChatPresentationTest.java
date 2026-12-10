@@ -55,6 +55,30 @@ public final class ChatPresentationTest {
         expect(ChatPresentation.formatReactionSummary("👍",new String[]{}).isEmpty());
         expect(ChatPresentation.mergeWindowStart(120,500)==0);
         expect(ChatPresentation.mergeWindowStart(540,500)==40);
-        System.out.println("ChatPresentation: 52 assertions passed");
+        expect(ChatPresentation.replyAuthorLabel(true,"Ana").equals("Você"));
+        expect(ChatPresentation.replyAuthorLabel(false,"  Ana Paula ").equals("Ana Paula"));
+        expect(ChatPresentation.replyAuthorLabel(false,"   ").equals("Mensagem"));
+        expect(ChatPresentation.replyAuthorLabel(false,null).equals("Mensagem"));
+        expect(ChatPresentation.replySnippet("image","📷 Imagem").equals("📷 Imagem"));
+        expect(ChatPresentation.replySnippet("image","mídia").equals("📷 Imagem"));
+        expect(ChatPresentation.replySnippet("image","Almoço\nno domingo").equals("📷 Almoço no domingo"));
+        expect(ChatPresentation.replySnippet("audio","qualquer coisa").equals("🎤 Mensagem de voz"));
+        expect(ChatPresentation.replySnippet("","Linha 1\r\nLinha 2\nLinha 3").equals("Linha 1 Linha 2 Linha 3"));
+        expect(ChatPresentation.replySnippet("",null).isEmpty());
+        String longText="a".repeat(200);
+        String snipped=ChatPresentation.replySnippet("",longText);
+        expect(snipped.length()==160&&snipped.endsWith("…"));
+        String longCap=ChatPresentation.replySnippet("image",longText);
+        expect(longCap.length()==160&&longCap.startsWith("📷 ")&&longCap.endsWith("…"));
+        expect(!ChatPresentation.shouldStartSwipeReply(8f,0f,10f));
+        expect(!ChatPresentation.shouldStartSwipeReply(15f,12f,10f));
+        expect(ChatPresentation.shouldStartSwipeReply(20f,10f,10f));
+        expect(ChatPresentation.swipeTranslation(-5f,64f,84f)==0f);
+        expect(ChatPresentation.swipeTranslation(0f,64f,84f)==0f);
+        expect(ChatPresentation.swipeTranslation(40f,64f,84f)==40f);
+        expect(ChatPresentation.swipeTranslation(64f,64f,84f)==64f);
+        expect(ChatPresentation.swipeTranslation(84f,64f,84f)==69f);
+        expect(ChatPresentation.swipeTranslation(400f,64f,84f)==84f);
+        System.out.println("ChatPresentation: 73 assertions passed");
     }
 }
