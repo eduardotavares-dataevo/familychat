@@ -1306,8 +1306,8 @@ class FamilyChatTest(unittest.TestCase):
         self.assertTrue(me.get("encryption_at_rest"))
         st, ver = self.call("/v1/version")
         self.assertEqual(st, 200)
-        self.assertEqual(ver["version"], "1.8.0")
-        self.assertEqual(ver["version_code"], 180)
+        self.assertEqual(ver["version"], "1.9.0")
+        self.assertEqual(ver["version_code"], 190)
         self.assertNotIn("encryption_at_rest", ver)
         self.assertNotIn("key_id", ver)
 

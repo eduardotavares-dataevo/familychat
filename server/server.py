@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -19,14 +20,14 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.cookies import SimpleCookie, CookieError
 from pathlib import Path
-from urllib.parse import urlsplit, parse_qs
+from urllib.parse import urlsplit, parse_qs, unquote
 
 import vault as vault_mod
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "1.8.0"
-VERSION_CODE = 180
+VERSION = "1.9.0"
+VERSION_CODE = 190
 VAULT = None
 E2EE_PREFIX = "e2ee1:"
 E2EE_MEDIA_MAGIC = b"E2E1"
@@ -45,7 +46,154 @@ SEARCH_MAX_SCANNED = 50000
 SEARCH_TIME_BUDGET_SECONDS = 2.0
 EDIT_WINDOW_SECONDS = 900
 AVATAR_MAX_BYTES = 196608
+AVATAR_MAX_DIM = 2048
+IMAGE_MAX_DIM = 8192
+IMAGE_MAX_PIXELS = 25_000_000
 TYPING_TTL_SECONDS = 6.0
+DEFAULT_ALLOWED_ORIGINS = ("https://familychat.dataevo.com.br",)
+LOCALHOST_ORIGIN_RE = re.compile(r"^http://(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?\Z")
+SENSITIVE_EXTENSIONS = (".db", ".sqlite", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".sql", ".bak", ".pem", ".key", ".age")
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_REDACT_PATTERNS = (
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:\s/@]+:)([^@\s]+)(@)"), r"\1[REDACTED]\3"),
+    (re.compile(r"(Authorization\s*:\s*(?:Bearer|Basic)\s+)([^\s,;\"']+)", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"(\bBearer\s+)([A-Za-z0-9._~+/=-]{8,})", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"), "[REDACTED_JWT]"),
+    (re.compile(r"\b(?:sk|whsec|gsk|pk_live|sk_live|sk_test|rk_live|xoxb|xoxp|ghp|gho|github_pat)_[A-Za-z0-9_-]{8,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\bxkeysib-[A-Za-z0-9_-]{8,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\bAGE-SECRET-KEY-[A-Z0-9]{10,}\b"), "[REDACTED_KEY]"),
+    (re.compile(r"(__Secure-familychat=)([^;\s]+)", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"([\"']?(?:password|passwd|senha|token|secret|api_key|apikey|invite|recovery_code)[\"']?\s*[:=]\s*[\"']?)([^\"'\s,&;}\]]+)", re.IGNORECASE), r"\1[REDACTED]"),
+)
+
+def redact_sensitive(text):
+    if not isinstance(text, str):
+        text = str(text)
+    for pattern, repl in _REDACT_PATTERNS:
+        text = pattern.sub(repl, text)
+    return text
+
+class RedactingFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            formatted = record.getMessage()
+        except Exception:
+            formatted = str(record.msg)
+        record.msg = redact_sensitive(formatted)
+        record.args = None
+        return True
+
+def configure_logging():
+    root = logging.getLogger()
+    if not any(isinstance(f, RedactingFilter) for f in root.filters):
+        root.addFilter(RedactingFilter())
+    for handler in root.handlers:
+        if not any(isinstance(f, RedactingFilter) for f in handler.filters):
+            handler.addFilter(RedactingFilter())
+    return logging.getLogger("familychat")
+
+LOGGER = configure_logging()
+
+def is_production():
+    env = (os.environ.get("FAMILYCHAT_ENV") or os.environ.get("ENV") or "").strip().lower()
+    return env in ("prod", "production")
+
+def allowed_cors_origins():
+    origins = set(DEFAULT_ALLOWED_ORIGINS)
+    extra = os.environ.get("FAMILYCHAT_ALLOWED_ORIGINS", "")
+    for item in extra.split(","):
+        cleaned = item.strip().rstrip("/")
+        if not cleaned or cleaned == "*":
+            continue
+        parsed = urlsplit(cleaned)
+        if parsed.scheme in ("http", "https") and parsed.netloc and not parsed.path and not parsed.query and not parsed.fragment:
+            if parsed.scheme == "https" or not is_production():
+                origins.add(cleaned)
+    return origins
+
+def is_allowed_origin(origin):
+    if not isinstance(origin, str):
+        return False
+    cleaned = origin.strip().rstrip("/")
+    if not cleaned or cleaned == "*" or CONTROL_CHAR_RE.search(cleaned):
+        return False
+    if cleaned in allowed_cors_origins():
+        return True
+    if not is_production() and LOCALHOST_ORIGIN_RE.fullmatch(cleaned):
+        return True
+    return False
+
+def is_sensitive_path(raw_path):
+    if not isinstance(raw_path, str):
+        return False
+    decoded = unquote(unquote(raw_path)).replace("\\", "/")
+    if decoded.startswith("/.well-known/"):
+        return False
+    segments = [seg for seg in decoded.split("/") if seg]
+    for seg in segments:
+        low = seg.lower()
+        if low == ".env" or low.startswith(".env."):
+            return True
+        if low == ".git":
+            return True
+        if low.startswith("secrets."):
+            return True
+        if low.startswith("dockerfile"):
+            return True
+        if low.startswith("docker-compose") and (low.endswith(".yml") or low.endswith(".yaml")):
+            return True
+        if any(low.endswith(ext) for ext in SENSITIVE_EXTENSIONS):
+            return True
+    return False
+
+def safe_redirect_target(raw, default="/app/"):
+    if not isinstance(raw, str) or not raw:
+        return default
+    if any(ch in raw for ch in ("\r", "\n", "\x00", "\\")):
+        return default
+    if not raw.startswith("/") or raw.startswith("//"):
+        return default
+    parsed = urlsplit(raw)
+    if parsed.scheme or parsed.netloc:
+        return default
+    return raw
+
+def validate_jpeg(raw, max_dim=IMAGE_MAX_DIM, max_pixels=IMAGE_MAX_PIXELS):
+    if not (isinstance(raw, (bytes, bytearray)) and len(raw) >= 4 and raw.startswith(b"\xff\xd8\xff") and raw.endswith(b"\xff\xd9")):
+        return False
+    i = 2
+    n = len(raw)
+    sof_markers = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+    standalone = {0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8, 0xD9}
+    while i + 1 < n:
+        if raw[i] != 0xFF:
+            break
+        while i < n and raw[i] == 0xFF:
+            i += 1
+        if i >= n:
+            break
+        marker = raw[i]
+        i += 1
+        if marker in standalone:
+            if marker == 0xD9:
+                break
+            continue
+        if marker == 0xDA:
+            break
+        if i + 2 > n:
+            break
+        seg_len = int.from_bytes(raw[i:i+2], "big")
+        if seg_len < 2 or i + seg_len > n:
+            break
+        if marker in sof_markers:
+            if seg_len < 7:
+                return False
+            height = int.from_bytes(raw[i+3:i+5], "big")
+            width = int.from_bytes(raw[i+5:i+7], "big")
+            if width <= 0 or height <= 0 or width > max_dim or height > max_dim or (width * height) > max_pixels:
+                return False
+        i += seg_len
+    return True
 AVATAR_PATH = re.compile(r"^/v1/avatar/([1-9][0-9]*)\Z")
 TYPING_LOCK = threading.Lock()
 TYPING = {}
@@ -156,6 +304,7 @@ def push_worker():
     class NoRedirect(requests.Session):
         def request(self,*args,**kwargs):
             kwargs["allow_redirects"]=False
+            kwargs.setdefault("timeout",8)
             return super().request(*args,**kwargs)
     while True:
         mid=PUSH_QUEUE.get()
@@ -277,9 +426,9 @@ def init():
         loaded_vault = vault_mod.Vault.from_file(key_path)
     except vault_mod.VaultKeyMissingError:
         loaded_vault = None
-    require_vault = os.environ.get("FAMILYCHAT_REQUIRE_VAULT") == "1"
+    require_vault = os.environ.get("FAMILYCHAT_REQUIRE_VAULT") == "1" or is_production()
     if require_vault and loaded_vault is None:
-        raise vault_mod.VaultKeyMissingError("FAMILYCHAT_REQUIRE_VAULT=1 exige arquivo de chave mestra.")
+        raise vault_mod.VaultKeyMissingError("Ambiente exige arquivo de chave mestra do cofre.")
     try:
         with db() as c:
             c.execute("PRAGMA journal_mode=WAL")
@@ -726,16 +875,74 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version="HTTP/1.0"
     server_version="FamilyChat"
     sys_version=""
+    def version_string(self): return "FamilyChat"
     def log_message(self,*args): pass  # Never log paths, bodies, emails or tokens.
     def setup(self):
         super().setup()
         self.connection.settimeout(35)
-    def send_security_headers(self):
+    def is_https_request(self):
+        if os.environ.get("FAMILYCHAT_HSTS") == "1":
+            return True
+        peer = (self.client_address[0] if self.client_address else "") or ""
+        try:
+            peer_addr = ipaddress.ip_address(peer)
+        except ValueError:
+            return False
+        if peer_addr.is_loopback or peer_addr.is_private:
+            proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            if proto == "https":
+                return True
+        return False
+    def send_cors_headers(self):
+        self.send_header("Vary","Origin")
+        origin=self.headers.get("Origin") if self.headers else None
+        if origin and is_allowed_origin(origin):
+            self.send_header("Access-Control-Allow-Origin",origin.strip().rstrip("/"))
+            self.send_header("Access-Control-Allow-Credentials","true")
+    def send_security_headers(self,csp=None):
         self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("X-Frame-Options","DENY")
         self.send_header("Referrer-Policy","no-referrer")
         self.send_header("Cross-Origin-Opener-Policy","same-origin")
         self.send_header("Cross-Origin-Resource-Policy","same-origin")
         self.send_header("Permissions-Policy","camera=(self), microphone=(self), geolocation=(), payment=(), usb=()")
+        self.send_header("Content-Security-Policy",csp or "default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+        if self.is_https_request():
+            self.send_header("Strict-Transport-Security","max-age=31536000; includeSubDomains")
+        self.send_cors_headers()
+    def send_error(self,code,message=None,explain=None):
+        safe_messages={
+            400:"Requisição inválida",
+            401:"Entre novamente",
+            403:"Acesso negado",
+            404:"Recurso não encontrado",
+            405:"Método não permitido",
+            413:"Conteúdo muito grande",
+            414:"Endereço muito longo",
+            429:"Muitas solicitações",
+            431:"Cabeçalhos muito grandes",
+            500:"Serviço indisponível",
+            501:"Método não suportado",
+        }
+        err_text=safe_messages.get(code,"Erro na requisição" if 400<=code<500 else "Serviço indisponível")
+        accept=(self.headers.get("Accept","") if self.headers else "").lower()
+        req_path=urlsplit(getattr(self,"path","") or "").path
+        wants_html=("text/html" in accept and "application/json" not in accept and not req_path.startswith("/v1/"))
+        try:
+            if wants_html:
+                body=f"<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><title>FamilyChat</title></head><body><h1>{int(code)}</h1><p>{err_text}</p></body></html>".encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type","text/html; charset=utf-8")
+                self.send_header("Content-Length",str(len(body)))
+                self.send_header("Cache-Control","no-store")
+                self.send_security_headers()
+                self.end_headers()
+                if getattr(self,"command","")!="HEAD":
+                    self.wfile.write(body)
+            else:
+                self.send_json(code,{"error":err_text})
+        except (BrokenPipeError,ConnectionResetError,TimeoutError):
+            pass
     def client_ip(self):
         peer = (self.client_address[0] if self.client_address else "") or ""
         try:
@@ -799,13 +1006,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type",mime)
         self.send_header("Content-Length",str(len(content)))
-        self.send_security_headers()
-        self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_security_headers("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         self.send_header("Cache-Control","no-store")
         self.end_headers()
         self.wfile.write(content)
     def body(self,limit=16384):
-        require(self.headers.get("Content-Type","").split(";")[0]=="application/json",415,"Formato inválido")
+        require(self.headers.get("Content-Type","").split(";")[0].strip().lower()=="application/json",415,"Formato inválido")
         try: size=int(self.headers.get("Content-Length","0"))
         except ValueError: raise Problem(400,"Dados inválidos")
         require(0<size<=limit,413,"Mensagem muito grande")
@@ -833,12 +1039,34 @@ class Handler(BaseHTTPRequestHandler):
         return row["uid"]
     def do_GET(self): self.handle_api("GET")
     def do_POST(self): self.handle_api("POST")
+    def do_OPTIONS(self):
+        path=urlsplit(self.path).path
+        if is_sensitive_path(path):
+            return self.send_json(403,{"error":"Acesso negado"})
+        origin=self.headers.get("Origin")
+        if origin and is_allowed_origin(origin):
+            self.send_response(204)
+            self.send_security_headers()
+            self.send_header("Access-Control-Allow-Methods","GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers","Authorization, Content-Type, X-FamilyChat-Web, X-FamilyChat-Uid")
+            self.send_header("Access-Control-Max-Age","600")
+            self.send_header("Content-Length","0")
+            self.end_headers()
+            return
+        self.send_json(403,{"error":"Origem não permitida"})
+    def do_PUT(self): self.send_error(405)
+    def do_DELETE(self): self.send_error(405)
+    def do_PATCH(self): self.send_error(405)
+    def do_HEAD(self): self.send_error(405)
+    def do_TRACE(self): self.send_error(405)
     def handle_api(self,method):
         try:
             path=urlsplit(self.path).path
+            if is_sensitive_path(path):
+                return self.send_json(403,{"error":"Acesso negado"})
             if path in WEB_FILES and method=="GET": return self.web_file(path)
             if path=="/app" and method=="GET":
-                self.send_response(302); self.send_header("Location","/app/"); self.send_security_headers(); self.end_headers(); return
+                self.send_response(302); self.send_header("Location",safe_redirect_target("/app/")); self.send_security_headers(); self.end_headers(); return
             if self.headers.get("X-FamilyChat-Web")=="1":
                 require(self.headers.get("Sec-Fetch-Site") in (None,"same-origin","none"),403,"Origem inválida")
             if path=="/download/familychat.apk" and method=="GET": return self.download()
@@ -872,7 +1100,7 @@ class Handler(BaseHTTPRequestHandler):
                     require(len(pw)>=6,400,"Use pelo menos 6 caracteres")
                     name=data.get("name")
                     code=data.get("invite")
-                    require(isinstance(name,str) and 1<=len(name.strip())<=50 and isinstance(code,str) and len(code)<=128)
+                    require(isinstance(name,str) and 1<=len(name.strip())<=50 and not CONTROL_CHAR_RE.search(name) and isinstance(code,str) and len(code)<=128)
                     hashed=password_hash(pw)
                     with db() as c:
                         c.execute("BEGIN IMMEDIATE")
@@ -1010,7 +1238,7 @@ class Handler(BaseHTTPRequestHandler):
                         except (ValueError,binascii.Error): raise Problem(400,"Foto de perfil inválida")
                         require(len(raw)>0,400,"Foto de perfil inválida")
                         require(len(raw)<=AVATAR_MAX_BYTES,413,"Foto de perfil excede 192 KB")
-                        require(raw.startswith(b"\xff\xd8\xff") and raw.endswith(b"\xff\xd9"),400,"Formato de imagem inválido")
+                        require(validate_jpeg(raw,max_dim=AVATAR_MAX_DIM),400,"Formato de imagem inválido")
                         prev_row=c.execute("SELECT updated FROM avatars WHERE uid=?",(uid,)).fetchone()
                         prev=prev_row["updated"] if prev_row is not None else None
                         ts=max(now(),(prev+1) if prev is not None else 0)
@@ -1050,7 +1278,9 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("INSERT INTO push_subscriptions VALUES(?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,p256dh=excluded.p256dh,auth=excluded.auth",(endpoint,session,enc_p256dh,enc_auth))
                     result={"ok":True}
                 elif path=="/v1/push/unsubscribe" and method=="POST":
-                    c.execute("DELETE FROM push_subscriptions WHERE endpoint=? AND session=?",(data.get("endpoint"),digest(self.auth_token())))
+                    ep=data.get("endpoint")
+                    require(isinstance(ep,str) and 1<=len(ep)<=2048,400,"Assinatura inválida")
+                    c.execute("DELETE FROM push_subscriptions WHERE endpoint=? AND session=?",(ep,digest(self.auth_token())))
                     result={"ok":True}
                 elif path=="/v1/sessions" and method=="GET":
                     c.execute("BEGIN IMMEDIATE")
@@ -1118,7 +1348,7 @@ class Handler(BaseHTTPRequestHandler):
                     elif path=="/v1/admin/invite" and method=="POST":
                         mail=email(data.get("email"))
                         name=data.get("name")
-                        require(isinstance(name,str) and 1<=len(name.strip())<=50,400,"Informe o nome")
+                        require(isinstance(name,str) and 1<=len(name.strip())<=50 and not CONTROL_CHAR_RE.search(name),400,"Informe o nome")
                         result=make_invite(c,mail,name.strip())
                     elif path=="/v1/admin/cancel" and method=="POST":
                         mail=email(data.get("email"))
@@ -1336,7 +1566,7 @@ class Handler(BaseHTTPRequestHandler):
                     target=integer(data.get("target"))
                     client=data.get("client_id")
                     e2ee_raw=data.get("e2ee")
-                    require(target!=uid and isinstance(client,str) and 8<=len(client)<=64)
+                    require(target!=uid and isinstance(client,str) and 8<=len(client)<=64 and not any(ord(ch)<33 or ord(ch)==127 for ch in client))
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
                     previous=c.execute("""SELECT m.id,m.target,m.important,m.reply,fm.source_mid
@@ -1470,7 +1700,7 @@ class Handler(BaseHTTPRequestHandler):
                             try: attachment=base64.b64decode(data["media"],validate=True)
                             except (ValueError,binascii.Error): raise Problem(400,"Mídia inválida")
                             require(0<len(attachment)<=1048576,413,"Mídia excede 1 MB")
-                            require((kind=="image" and attachment.startswith(b"\xff\xd8\xff") and attachment.endswith(b"\xff\xd9")) or (kind=="audio" and len(attachment)>12 and attachment[4:8]==b"ftyp"),400,"Formato de mídia inválido")
+                            require((kind=="image" and validate_jpeg(attachment)) or (kind=="audio" and len(attachment)>12 and attachment[4:8]==b"ftyp"),400,"Formato de mídia inválido")
                             if kind=="image":
                                 if "caption" in data:
                                     caption=data["caption"]
@@ -1489,7 +1719,7 @@ class Handler(BaseHTTPRequestHandler):
                         require(isinstance(body,str) and 1<=len(body.strip())<=4000)
                         require(not body.strip().startswith(E2EE_PREFIX),400,"Corpo E2EE requer envelope válido")
                         body_to_store=body.strip()
-                    require(target!=uid and type(important) is bool and isinstance(client,str) and 8<=len(client)<=64)
+                    require(target!=uid and type(important) is bool and isinstance(client,str) and 8<=len(client)<=64 and not any(ord(ch)<33 or ord(ch)==127 for ch in client))
                     if reply is not None: integer(reply,1)
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
@@ -1565,8 +1795,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200,result)
         except Problem as e: self.send_json(e.status,{"error":e.message})
         except (BrokenPipeError,ConnectionResetError,TimeoutError): pass
-        except Exception:
+        except Exception as exc:
             # Fail closed and never leak database details.
+            LOGGER.error("Erro interno em %s: %s", method, redact_sensitive(type(exc).__name__))
             self.send_json(500,{"error":"Serviço indisponível"})
 class Server(ThreadingHTTPServer):
     daemon_threads=True

@@ -61,8 +61,8 @@ test('browsers without Badging API still show the system notification',async()=>
   assert.deepEqual(w.messages,['familychat-push']);
 });
 
-test('service worker uses shell cache version 180 and caches e2ee.js',()=>{
-  assert.match(source,/const CACHE='familychat-shell-180';/);
+test('service worker uses shell cache version 190 and caches e2ee.js',()=>{
+  assert.match(source,/const CACHE='familychat-shell-190';/);
   assert.match(source,/'\/app\/e2ee\.js'/);
 });
 
@@ -85,4 +85,19 @@ test('PWA assets satisfy strict CSP without inline styles, scripts or unsafe DOM
   assert.doesNotMatch(e2eeJs,/\.style\b|setAttribute\s*\(\s*['"]style['"]|innerHTML|outerHTML|insertAdjacentHTML|\beval\s*\(|new\s+Function\b/);
   assert.doesNotMatch(appHtml,/\bstyle\s*=|\bon[a-z]+\s*=|<style\b|<script(?![^>]*\bsrc=)/i);
   assert.doesNotMatch(indexHtml,/\bstyle\s*=|\bon[a-z]+\s*=|<style\b|<script(?![^>]*\bsrc=)/i);
+});
+
+test('PWA includes skeleton loading, lazy image decoding, auto-growing composer and timeout handling',()=>{
+  const path=require('node:path');
+  const webDir=path.join(__dirname,'../server/web');
+  const appJs=fs.readFileSync(path.join(webDir,'app.js'),'utf8');
+  const css=fs.readFileSync(path.join(webDir,'style.css'),'utf8');
+  assert.match(css,/\.skeleton-block\{/);
+  assert.match(css,/prefers-reduced-motion:reduce/);
+  assert.match(appJs,/function renderContactsSkeleton\(/);
+  assert.match(appJs,/function renderMessagesSkeleton\(/);
+  assert.match(appJs,/loading='lazy'/);
+  assert.match(appJs,/decoding='async'/);
+  assert.match(appJs,/function resizeComposer\(/);
+  assert.match(appJs,/A conexão demorou demais/);
 });

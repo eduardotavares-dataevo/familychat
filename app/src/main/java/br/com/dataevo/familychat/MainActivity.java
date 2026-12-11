@@ -8,6 +8,7 @@ import android.graphics.Typeface;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.media.MediaRecorder;
 import android.media.MediaPlayer;
 import android.content.res.ColorStateList;
@@ -28,7 +29,7 @@ import java.util.Locale;
 import java.util.concurrent.*;
 
 public class MainActivity extends Activity {
-    static final int GREEN=0xff17272d, BG=0xff101b20, CHAT_BG=0xff0b151b, ACCENT=0xff36c9a4, INK=0xffedf3f5, MUTED=0xff9eafb6, SURFACE=0xff202f35, ACTION=0xff087b66;
+    static final int GREEN=0xff17212b, BG=0xff0e1621, CHAT_BG=0xff0a111a, ACCENT=0xff36c9a4, INK=0xfff1f5f8, MUTED=0xff8b9eb0, SURFACE=0xff17212b, SURFACE_ALT=0xff1e2c3a, BUBBLE_IN=0xff182533, BUBBLE_OUT=0xff1b5e52, BORDER=0xff243447, ACTION=0xff2ea68f;
     static volatile boolean visible=false;
     final ExecutorService io=Executors.newSingleThreadExecutor();
     final Handler main=new Handler(Looper.getMainLooper());
@@ -91,8 +92,9 @@ public class MainActivity extends Activity {
     }
     void showTracked(Dialog dialog){
         activeDialogs.add(dialog);
-        if(Api.screenSecure(this)&&dialog.getWindow()!=null){
-            dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        if(dialog.getWindow()!=null){
+            if(Api.screenSecure(this))dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            if(dialog instanceof AlertDialog)dialog.getWindow().setBackgroundDrawable(roundedStroke(SURFACE,BORDER,24));
         }
         dialog.show();
     }
@@ -131,10 +133,20 @@ public class MainActivity extends Activity {
     final Runnable refresh=new Runnable(){public void run(){if(logged&&visible){if(Api.token(MainActivity.this).isEmpty())endLocalSession();else{Outbox.kick(MainActivity.this);refreshScreen();}}main.postDelayed(this,4000);}};
     int dp(float n){return (int)(n*getResources().getDisplayMetrics().density+.5f);}
     int constrainedWidth(int maxDp){int w=getResources().getDisplayMetrics().widthPixels,m=dp(maxDp);return w>m?m:LinearLayout.LayoutParams.MATCH_PARENT;}
+    int bubbleMaxWidth(){int w=getResources().getDisplayMetrics().widthPixels;return Math.min(dp(304),(int)(w*0.80f));}
     TextView text(String s,int size){TextView t=new TextView(this);t.setText(s);t.setTextSize(size);t.setTextColor(INK);return t;}
-    Button button(String s){Button b=new Button(this);b.setText(s);b.setAllCaps(false);return b;}
-    EditText field(String hint,int type){EditText e=new EditText(this);e.setHint(hint);e.setInputType(type);e.setSingleLine(true);return e;}
+    GradientDrawable rounded(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
+    GradientDrawable roundedCorners(int color,int tl,int tr,int br,int bl){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadii(new float[]{dp(tl),dp(tl),dp(tr),dp(tr),dp(br),dp(br),dp(bl),dp(bl)});return d;}
+    GradientDrawable roundedStroke(int color,int strokeColor,int radius){GradientDrawable d=rounded(color,radius);d.setStroke(dp(1),strokeColor);return d;}
+    RippleDrawable rippleRounded(int bgColor,int radius){return new RippleDrawable(ColorStateList.valueOf(0x33ffffff),rounded(bgColor,radius),rounded(Color.WHITE,radius));}
+    RippleDrawable rippleStroke(int bgColor,int strokeColor,int radius){return new RippleDrawable(ColorStateList.valueOf(0x33ffffff),roundedStroke(bgColor,strokeColor,radius),rounded(Color.WHITE,radius));}
+    Button button(String s){Button b=new Button(this);b.setText(s);b.setAllCaps(false);b.setTextSize(15);b.setTypeface(null,Typeface.BOLD);b.setTextColor(INK);b.setMinHeight(dp(48));b.setMinimumHeight(dp(48));b.setPadding(dp(18),dp(11),dp(18),dp(11));b.setBackground(rippleStroke(SURFACE_ALT,BORDER,18));b.setStateListAnimator(null);b.setGravity(Gravity.CENTER);return b;}
+    Button primaryButton(String s){Button b=new Button(this);b.setText(s);b.setAllCaps(false);b.setTextSize(15.5f);b.setTypeface(null,Typeface.BOLD);b.setTextColor(Color.WHITE);b.setMinHeight(dp(52));b.setMinimumHeight(dp(52));b.setPadding(dp(22),dp(12),dp(22),dp(12));b.setBackground(rippleRounded(ACTION,24));b.setStateListAnimator(null);b.setGravity(Gravity.CENTER);return b;}
+    Button ghostButton(String s){Button b=new Button(this);b.setText(s);b.setAllCaps(false);b.setTextSize(14.5f);b.setTypeface(null,Typeface.BOLD);b.setTextColor(ACCENT);b.setMinHeight(dp(46));b.setMinimumHeight(dp(46));b.setPadding(dp(16),dp(10),dp(16),dp(10));b.setBackground(rippleRounded(Color.TRANSPARENT,18));b.setStateListAnimator(null);b.setGravity(Gravity.CENTER);return b;}
+    EditText field(String hint,int type){EditText e=new EditText(this);e.setHint(hint);e.setHintTextColor(MUTED);e.setTextColor(INK);e.setTextSize(15.5f);e.setInputType(type);e.setSingleLine(true);e.setMinHeight(dp(52));e.setPadding(dp(16),dp(14),dp(16),dp(14));e.setBackground(roundedStroke(SURFACE_ALT,BORDER,18));return e;}
     LinearLayout vertical(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+    LinearLayout card(int padH,int padV){LinearLayout c=vertical();c.setBackground(roundedStroke(SURFACE,BORDER,20));c.setPadding(dp(padH),dp(padV),dp(padH),dp(padV));return c;}
+    Switch styledSwitch(String label,boolean checked){Switch sw=new Switch(this);sw.setText(label);sw.setTextColor(INK);sw.setTextSize(15);sw.setMinHeight(dp(50));sw.setChecked(checked);int[][] states=new int[][]{new int[]{android.R.attr.state_checked},new int[]{}};sw.setThumbTintList(new ColorStateList(states,new int[]{ACCENT,0xffb0c0d0}));sw.setTrackTintList(new ColorStateList(states,new int[]{0x8836c9a4,BORDER}));return sw;}
     void page(){
         root=vertical();root.setBackgroundColor(BG);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
@@ -152,10 +164,9 @@ public class MainActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(0);
         setContentView(root);root.requestApplyInsets();
     }
-    GradientDrawable rounded(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
-    Button iconButton(String icon,String label,int color){Button b=button(icon);b.setContentDescription(label);b.setTextSize(20);b.setTextColor(Color.WHITE);b.setMinWidth(0);b.setMinimumWidth(0);b.setMinHeight(0);b.setMinimumHeight(0);b.setPadding(0,0,0,0);b.setBackground(rounded(color,24));return b;}
+    Button iconButton(String icon,String label,int color){Button b=new Button(this);b.setText(icon);b.setAllCaps(false);b.setContentDescription(label);b.setTextSize(20);b.setTextColor(Color.WHITE);b.setMinWidth(0);b.setMinimumWidth(0);b.setMinHeight(0);b.setMinimumHeight(0);b.setPadding(0,0,0,0);b.setBackground(rippleRounded(color,999));b.setStateListAnimator(null);b.setGravity(Gravity.CENTER);return b;}
     void heading(String title){TextView t=text(title,26);t.setTypeface(null,Typeface.BOLD);t.setTextColor(ACCENT);root.addView(t);}
-    ImageView brandLogo(){ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.familychat_brand);logo.setScaleType(ImageView.ScaleType.FIT_CENTER);logo.setContentDescription("Logomarca FamilyChat");logo.setBackground(rounded(0xfff9f7f8,14));logo.setClipToOutline(true);return logo;}
+    ImageView brandLogo(){ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.familychat_brand);logo.setScaleType(ImageView.ScaleType.FIT_CENTER);logo.setContentDescription("Logomarca FamilyChat");logo.setBackground(rounded(0xfff9f7f8,22));logo.setClipToOutline(true);return logo;}
     View contactAvatar(long id,String name,int size){return contactAvatar(id,name,size,avatarVersions.containsKey(id)?avatarVersions.get(id):0L);}
     View contactAvatar(long id,String name,int size,long avatarUpdated){
         if(id==0)return brandLogo();
@@ -427,22 +438,40 @@ public class MainActivity extends Activity {
     void auth(boolean register){
         logged=false;listing=false;busy=false;messages=null;scroll=null;input=null;important=null;replyBar=null;replyBarAuthor=null;replyBarPreview=null;currentPinned=null;pinnedBanner=null;pinnedBannerAuthor=null;pinnedBannerPreview=null;chatSubtitle=null;chatAvatarSlot=null;scrollBottomBtn=null;settingsAvatarSlot=null;settingsRemoveAvatarBtn=null;attachButton=null;micButton=null;sendButton=null;clearReplyTarget();historySnapshot=new JSONArray();listJson="";imageCache.evictAll();loadingImages.clear();avatarCache.evictAll();loadingAvatars.clear();avatarVersions.clear();myName="";myAvatarUpdated=0;serverEncryptedAtRest=false;pendingSaveBytes=null;savingImage=false;choosingImage=false;clearChatTransientState();stopAudio();page();root.setBackgroundColor(BG);
         ScrollView loginScroll=new ScrollView(this);loginScroll.setFillViewport(true);
-        LinearLayout authWrap=vertical();authWrap.setGravity(Gravity.CENTER);
-        LinearLayout form=vertical();form.setPadding(dp(16),dp(16),dp(16),dp(16));
-        LinearLayout.LayoutParams formLp=new LinearLayout.LayoutParams(constrainedWidth(460),-2);formLp.gravity=Gravity.CENTER_HORIZONTAL;
+        LinearLayout authWrap=vertical();authWrap.setGravity(Gravity.CENTER);authWrap.setPadding(dp(18),dp(24),dp(18),dp(24));
+        LinearLayout form=vertical();form.setBackground(roundedStroke(SURFACE,BORDER,26));form.setPadding(dp(24),dp(28),dp(24),dp(24));form.setElevation(dp(8));
+        LinearLayout.LayoutParams formLp=new LinearLayout.LayoutParams(constrainedWidth(440),-2);formLp.gravity=Gravity.CENTER_HORIZONTAL;
         authWrap.addView(form,formLp);loginScroll.addView(authWrap);root.addView(loginScroll,new LinearLayout.LayoutParams(-1,0,1));
-        ImageView logo=brandLogo();LinearLayout.LayoutParams logoParams=new LinearLayout.LayoutParams(dp(132),dp(132));logoParams.gravity=Gravity.CENTER_HORIZONTAL;logoParams.topMargin=dp(12);form.addView(logo,logoParams);
-        TextView brand=text("FamilyChat",26);brand.setGravity(Gravity.CENTER);brand.setTypeface(null,Typeface.BOLD);brand.setTextColor(ACCENT);form.addView(brand);
-        TextView tagline=text("Conversas privadas da sua família",16);tagline.setGravity(Gravity.CENTER);form.addView(tagline);
+        ImageView logo=brandLogo();LinearLayout.LayoutParams logoParams=new LinearLayout.LayoutParams(dp(108),dp(108));logoParams.gravity=Gravity.CENTER_HORIZONTAL;logoParams.bottomMargin=dp(16);form.addView(logo,logoParams);
+        TextView brand=text("FamilyChat",26);brand.setGravity(Gravity.CENTER);brand.setTypeface(null,Typeface.BOLD);brand.setTextColor(INK);form.addView(brand);
+        TextView tagline=text(register?"Crie sua conta com o convite da família":"Conversas privadas da sua família",14);tagline.setGravity(Gravity.CENTER);tagline.setTextColor(MUTED);tagline.setPadding(0,dp(4),0,dp(22));form.addView(tagline);
         EditText mail=field("E-mail",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
         EditText password=field("Senha",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);
         EditText name=field("Seu nome",InputType.TYPE_CLASS_TEXT);EditText invite=field("Código de convite",InputType.TYPE_CLASS_TEXT);
-        form.addView(mail);form.addView(password);if(register){form.addView(name);form.addView(invite);}
-        Button enter=button(register?"Criar conta":"Entrar");form.addView(enter);
-        Button switcher=button(register?"Já tenho conta":"Tenho um convite");form.addView(switcher);
+        LinearLayout.LayoutParams fGap=new LinearLayout.LayoutParams(-1,-2);fGap.bottomMargin=dp(12);
+        form.addView(mail,fGap);
+        LinearLayout.LayoutParams fGap2=new LinearLayout.LayoutParams(-1,-2);fGap2.bottomMargin=dp(12);
+        form.addView(password,fGap2);
+        if(register){
+            LinearLayout.LayoutParams fGap3=new LinearLayout.LayoutParams(-1,-2);fGap3.bottomMargin=dp(12);
+            form.addView(name,fGap3);
+            LinearLayout.LayoutParams fGap4=new LinearLayout.LayoutParams(-1,-2);fGap4.bottomMargin=dp(12);
+            form.addView(invite,fGap4);
+        }
+        Button enter=primaryButton(register?"Criar conta":"Entrar");
+        LinearLayout.LayoutParams enterLp=new LinearLayout.LayoutParams(-1,-2);enterLp.topMargin=dp(8);enterLp.bottomMargin=dp(10);
+        form.addView(enter,enterLp);
+        Button switcher=button(register?"Já tenho conta":"Tenho um convite");
+        LinearLayout.LayoutParams swLp=new LinearLayout.LayoutParams(-1,-2);swLp.bottomMargin=dp(6);
+        form.addView(switcher,swLp);
         switcher.setOnClickListener(v->auth(!register));
-        if(!register){Button recovery=button("Esqueci minha senha");form.addView(recovery);recovery.setOnClickListener(v->recoverAccount(mail.getText().toString()));}
-        TextView notice=text("Acesso por convite. Mensagens protegidas em trânsito por HTTPS.",13);form.addView(notice);
+        if(!register){
+            Button recovery=ghostButton("Esqueci minha senha");
+            LinearLayout.LayoutParams recLp=new LinearLayout.LayoutParams(-1,-2);recLp.topMargin=dp(2);
+            form.addView(recovery,recLp);
+            recovery.setOnClickListener(v->recoverAccount(mail.getText().toString()));
+        }
+        TextView notice=text("Acesso por convite · Criptografia ponta a ponta e HTTPS",12);notice.setGravity(Gravity.CENTER);notice.setTextColor(MUTED);notice.setPadding(0,dp(14),0,0);form.addView(notice);
         enter.setOnClickListener(v->{enter.setEnabled(false);switcher.setEnabled(false);String m=mail.getText().toString(),p=password.getText().toString(),n=name.getText().toString(),i=invite.getText().toString();
             io.execute(()->{try{JSONObject r=Api.call(this,register?"/v1/register":"/v1/login",Api.obj("email",m,"password",p,"name",n,"invite",i,"device",ChatPresentation.formatDeviceLabel(Build.MANUFACTURER,Build.MODEL)),false);
                 Api.save(this,r.getString("token"),r.getLong("uid"));runOnUiThread(()->{people();permissions();});
@@ -451,11 +480,13 @@ public class MainActivity extends Activity {
     }
     EditText passwordField(String label){return field(label,InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_PASSWORD);}
     void recoverAccount(String initialEmail){
-        LinearLayout panel=vertical();panel.setPadding(dp(16),dp(8),dp(16),dp(8));
-        panel.addView(text("Peça um código de recuperação ao administrador da família. O código vale por uma hora.",14));
+        LinearLayout panel=vertical();panel.setPadding(dp(20),dp(14),dp(20),dp(10));
+        TextView hint=text("Peça um código de recuperação ao administrador da família. O código vale por uma hora.",13);hint.setTextColor(MUTED);hint.setPadding(0,0,0,dp(14));panel.addView(hint);
         EditText email=field("E-mail",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);email.setText(initialEmail);
         EditText code=field("Código de recuperação",InputType.TYPE_CLASS_TEXT);EditText password=passwordField("Nova senha (6+ caracteres)");
-        panel.addView(email);panel.addView(code);panel.addView(password);
+        LinearLayout.LayoutParams g1=new LinearLayout.LayoutParams(-1,-2);g1.bottomMargin=dp(10);panel.addView(email,g1);
+        LinearLayout.LayoutParams g2=new LinearLayout.LayoutParams(-1,-2);g2.bottomMargin=dp(10);panel.addView(code,g2);
+        panel.addView(password,new LinearLayout.LayoutParams(-1,-2));
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Recuperar conta").setView(panel).setNegativeButton("Cancelar",null).setPositiveButton("Redefinir",null).create();
         dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             String m=email.getText().toString(),c=code.getText().toString(),p=password.getText().toString();
@@ -467,8 +498,10 @@ public class MainActivity extends Activity {
         }));showTracked(dialog);
     }
     void changePassword(){
-        LinearLayout panel=vertical();panel.setPadding(dp(16),dp(8),dp(16),dp(8));
-        EditText current=passwordField("Senha atual"),next=passwordField("Nova senha (6+ caracteres)");panel.addView(current);panel.addView(next);
+        LinearLayout panel=vertical();panel.setPadding(dp(20),dp(14),dp(20),dp(10));
+        EditText current=passwordField("Senha atual"),next=passwordField("Nova senha (6+ caracteres)");
+        LinearLayout.LayoutParams g1=new LinearLayout.LayoutParams(-1,-2);g1.bottomMargin=dp(10);panel.addView(current,g1);
+        panel.addView(next,new LinearLayout.LayoutParams(-1,-2));
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Alterar senha").setView(panel).setNegativeButton("Cancelar",null).setPositiveButton("Salvar",null).create();
         String session=Api.token(this);
         dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
@@ -506,35 +539,39 @@ public class MainActivity extends Activity {
     boolean alwaysReply(){return Api.prefs(this).getBoolean(alwaysKey(),false);}
     void settings(){
         if(!logged||!listing)return;
-        LinearLayout panel=vertical();panel.setPadding(dp(20),dp(12),dp(20),dp(12));
-        LinearLayout profileCard=vertical();profileCard.setGravity(Gravity.CENTER_HORIZONTAL);profileCard.setBackground(rounded(SURFACE,14));profileCard.setPadding(dp(16),dp(16),dp(16),dp(14));
+        LinearLayout panel=vertical();panel.setPadding(dp(18),dp(14),dp(18),dp(16));
+        LinearLayout profileCard=card(18,18);profileCard.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams pclp=new LinearLayout.LayoutParams(-1,-2);pclp.bottomMargin=dp(14);
-        TextView profileHeading=text("Foto de perfil",15);profileHeading.setTypeface(null,Typeface.BOLD);profileHeading.setTextColor(ACCENT);profileCard.addView(profileHeading);
+        TextView profileHeading=text("Foto de perfil",14);profileHeading.setTypeface(null,Typeface.BOLD);profileHeading.setTextColor(ACCENT);profileCard.addView(profileHeading);
         settingsAvatarSlot=new FrameLayout(this);
-        LinearLayout.LayoutParams salp=new LinearLayout.LayoutParams(dp(76),dp(76));salp.topMargin=dp(10);salp.bottomMargin=dp(8);
+        LinearLayout.LayoutParams salp=new LinearLayout.LayoutParams(dp(80),dp(80));salp.topMargin=dp(12);salp.bottomMargin=dp(10);
         profileCard.addView(settingsAvatarSlot,salp);
-        if(!myName.isEmpty()){TextView profileName=text(myName,16);profileName.setTypeface(null,Typeface.BOLD);profileName.setGravity(Gravity.CENTER);profileCard.addView(profileName);}
-        TextView profileNote=text("Visível apenas para membros da família conectados.",12);profileNote.setTextColor(MUTED);profileNote.setGravity(Gravity.CENTER);profileNote.setPadding(0,dp(4),0,dp(10));profileCard.addView(profileNote);
-        Button changePhoto=button("Alterar foto");changePhoto.setMinHeight(dp(48));profileCard.addView(changePhoto,new LinearLayout.LayoutParams(-1,-2));
+        if(!myName.isEmpty()){TextView profileName=text(myName,17);profileName.setTypeface(null,Typeface.BOLD);profileName.setGravity(Gravity.CENTER);profileCard.addView(profileName);}
+        TextView profileNote=text("Visível apenas para membros da família conectados.",12);profileNote.setTextColor(MUTED);profileNote.setGravity(Gravity.CENTER);profileNote.setPadding(0,dp(4),0,dp(14));profileCard.addView(profileNote);
+        Button changePhoto=primaryButton("Alterar foto");profileCard.addView(changePhoto,new LinearLayout.LayoutParams(-1,-2));
         changePhoto.setOnClickListener(v->showAvatarOptions());
-        settingsRemoveAvatarBtn=button("Remover foto");settingsRemoveAvatarBtn.setMinHeight(dp(48));
-        LinearLayout.LayoutParams rmlp=new LinearLayout.LayoutParams(-1,-2);rmlp.topMargin=dp(6);
+        settingsRemoveAvatarBtn=button("Remover foto");
+        LinearLayout.LayoutParams rmlp=new LinearLayout.LayoutParams(-1,-2);rmlp.topMargin=dp(8);
         profileCard.addView(settingsRemoveAvatarBtn,rmlp);
         settingsRemoveAvatarBtn.setOnClickListener(v->confirmRemoveAvatar());
         refreshSettingsAvatar();
         panel.addView(profileCard,pclp);
-        Switch always=new Switch(this);always.setText("Solicitar resposta sempre");always.setTextSize(16);always.setChecked(alwaysReply());panel.addView(always,new LinearLayout.LayoutParams(-1,dp(52)));
-        panel.addView(text("Marca automaticamente a solicitação de resposta em novas mensagens de texto, imagens e áudios. Você pode desmarcar antes de enviar.",13));
+
+        LinearLayout notifCard=card(16,16);
+        LinearLayout.LayoutParams nclp=new LinearLayout.LayoutParams(-1,-2);nclp.bottomMargin=dp(14);
+        TextView notifHeading=text("Notificações e alertas",14);notifHeading.setTypeface(null,Typeface.BOLD);notifHeading.setTextColor(ACCENT);notifHeading.setPadding(0,0,0,dp(6));notifCard.addView(notifHeading);
+        Switch always=styledSwitch("Solicitar resposta sempre",alwaysReply());notifCard.addView(always,new LinearLayout.LayoutParams(-1,-2));
+        TextView alwaysDesc=text("Marca automaticamente a solicitação de resposta em novas mensagens. Você pode desmarcar antes de enviar.",12);alwaysDesc.setTextColor(MUTED);alwaysDesc.setPadding(0,0,0,dp(10));notifCard.addView(alwaysDesc);
         always.setOnCheckedChangeListener((v,on)->{Api.prefs(this).edit().putBoolean(alwaysKey(),on).apply();if(!listing&&important!=null)important.setChecked(on);});
-        Switch background=new Switch(this);background.setText("Conexão em segundo plano");background.setChecked(Api.prefs(this).getBoolean("background",false));panel.addView(background,new LinearLayout.LayoutParams(-1,dp(56)));
+        Switch background=styledSwitch("Conexão em segundo plano",Api.prefs(this).getBoolean("background",false));notifCard.addView(background,new LinearLayout.LayoutParams(-1,-2));
         background.setOnCheckedChangeListener((v,on)->{Api.prefs(this).edit().putBoolean("background",on).apply();if(on)startConnection();else stopService(new Intent(this,MessageService.class));});
         if(Api.isAdmin(this)){
-            Switch reminders=new Switch(this);reminders.setText("Relembrar pedidos de resposta");reminders.setChecked(Api.repeatRequests(this));panel.addView(reminders,new LinearLayout.LayoutParams(-1,dp(56)));
+            Switch reminders=styledSwitch("Relembrar pedidos de resposta",Api.repeatRequests(this));notifCard.addView(reminders,new LinearLayout.LayoutParams(-1,-2));
             reminders.setOnCheckedChangeListener((v,on)->Api.setRepeatRequests(this,on));
         }
-        panel.addView(text("Se você sair sem enviar mensagem, o alerta poderá voltar. Fechar adia por um minuto. Até dois lembretes por pedido.",13));
-        Button overlays=button("Configurar alertas centrais");panel.addView(overlays);overlays.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Alertas centrais").setMessage("Permissão opcional. Os alertas são dispensáveis e não bloqueiam o tablet.").setPositiveButton("Configurar",(a,b)->startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName())))).setNegativeButton("Cancelar",null).show());
-        Button diagnostic=button("Diagnóstico das notificações");panel.addView(diagnostic);diagnostic.setOnClickListener(v->{
+        TextView remDesc=text("Se você sair sem enviar mensagem, o alerta poderá voltar. Fechar adia por 1 minuto (até 2 lembretes).",12);remDesc.setTextColor(MUTED);remDesc.setPadding(0,dp(2),0,dp(12));notifCard.addView(remDesc);
+        Button overlays=button("Configurar alertas centrais");LinearLayout.LayoutParams ovLp=new LinearLayout.LayoutParams(-1,-2);ovLp.bottomMargin=dp(8);notifCard.addView(overlays,ovLp);overlays.setOnClickListener(v->showTracked(new AlertDialog.Builder(this).setTitle("Alertas centrais").setMessage("Permissão opcional. Os alertas são dispensáveis e não bloqueiam o tablet.").setPositiveButton("Configurar",(a,b)->startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,Uri.parse("package:"+getPackageName())))).setNegativeButton("Cancelar",null).create()));
+        Button diagnostic=button("Diagnóstico das notificações");notifCard.addView(diagnostic,new LinearLayout.LayoutParams(-1,-2));diagnostic.setOnClickListener(v->{
             NotificationManager nm=getSystemService(NotificationManager.class);
             NotificationChannel channel=nm.getNotificationChannel(MessageService.IMPORTANT);
             String details="Notificações: "+(nm.areNotificationsEnabled()?"permitidas":"desativadas")
@@ -542,23 +579,31 @@ public class MainActivity extends Activity {
                 +"\nSobreposição: "+(Settings.canDrawOverlays(this)?"permitida":"não permitida")
                 +"\nConexão em segundo plano: "+(Api.prefs(this).getBoolean("background",false)?"habilitada":"desabilitada")
                 +"\n\nTransporte: HTTPS (long polling). As permissões não garantem entrega quando o sistema interrompe o serviço.";
-            new AlertDialog.Builder(this).setTitle("Diagnóstico neste aparelho").setMessage(details).setPositiveButton("Fechar",null).show();
+            showTracked(new AlertDialog.Builder(this).setTitle("Diagnóstico neste aparelho").setMessage(details).setPositiveButton("Fechar",null).create());
         });
-        Switch screenSecure=new Switch(this);screenSecure.setText("Proteger tela contra capturas");screenSecure.setTextSize(16);screenSecure.setMinHeight(dp(48));screenSecure.setChecked(Api.screenSecure(this));panel.addView(screenSecure,new LinearLayout.LayoutParams(-1,dp(52)));
-        panel.addView(text("Impede capturas de tela e oculta prévia do aplicativo na troca de telas recentes.",13));
-        Button password=button("Alterar senha");panel.addView(password);password.setOnClickListener(v->changePassword());
-        LinearLayout sessionsCard=vertical();sessionsCard.setBackground(rounded(SURFACE,14));sessionsCard.setPadding(dp(14),dp(12),dp(14),dp(12));
-        LinearLayout.LayoutParams sclp=new LinearLayout.LayoutParams(-1,-2);sclp.topMargin=dp(10);sclp.bottomMargin=dp(10);
-        TextView sessionsHeading=text("Aparelhos conectados",15);sessionsHeading.setTypeface(null,Typeface.BOLD);sessionsHeading.setTextColor(ACCENT);sessionsCard.addView(sessionsHeading);
+        panel.addView(notifCard,nclp);
+
+        LinearLayout privCard=card(16,16);
+        LinearLayout.LayoutParams prclp=new LinearLayout.LayoutParams(-1,-2);prclp.bottomMargin=dp(14);
+        TextView privHeading=text("Privacidade e segurança",14);privHeading.setTypeface(null,Typeface.BOLD);privHeading.setTextColor(ACCENT);privHeading.setPadding(0,0,0,dp(6));privCard.addView(privHeading);
+        Switch screenSecure=styledSwitch("Proteger tela contra capturas",Api.screenSecure(this));privCard.addView(screenSecure,new LinearLayout.LayoutParams(-1,-2));
+        TextView secDesc=text("Impede capturas de tela e oculta prévia do aplicativo na troca de telas recentes.",12);secDesc.setTextColor(MUTED);secDesc.setPadding(0,0,0,dp(12));privCard.addView(secDesc);
+        Button password=button("Alterar senha");privCard.addView(password,new LinearLayout.LayoutParams(-1,-2));password.setOnClickListener(v->changePassword());
+        panel.addView(privCard,prclp);
+
+        LinearLayout sessionsCard=card(16,16);
+        LinearLayout.LayoutParams sclp=new LinearLayout.LayoutParams(-1,-2);sclp.bottomMargin=dp(14);
+        TextView sessionsHeading=text("Aparelhos conectados",14);sessionsHeading.setTypeface(null,Typeface.BOLD);sessionsHeading.setTextColor(ACCENT);sessionsHeading.setPadding(0,0,0,dp(4));sessionsCard.addView(sessionsHeading);
         LinearLayout sessionsList=vertical();sessionsCard.addView(sessionsList,new LinearLayout.LayoutParams(-1,-2));
         panel.addView(sessionsCard,sclp);
         String myFp=E2eeStore.myDeviceFingerprint(this);
         if(!myFp.isEmpty()){
-            LinearLayout fpCard=vertical();fpCard.setBackground(rounded(SURFACE,14));fpCard.setPadding(dp(14),dp(12),dp(14),dp(12));
-            TextView fpTitle=text("Código de segurança deste aparelho",15);fpTitle.setTypeface(null,Typeface.BOLD);fpTitle.setTextColor(ACCENT);fpCard.addView(fpTitle);
-            TextView fpCode=text(myFp,18);fpCode.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);fpCode.setPadding(0,dp(8),0,dp(4));fpCard.addView(fpCode);
+            LinearLayout fpCard=card(16,16);
+            TextView fpTitle=text("Código de segurança deste aparelho",14);fpTitle.setTypeface(null,Typeface.BOLD);fpTitle.setTextColor(ACCENT);fpCard.addView(fpTitle);
+            TextView fpCode=text(myFp,18);fpCode.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);fpCode.setGravity(Gravity.CENTER);fpCode.setBackground(roundedStroke(SURFACE_ALT,BORDER,14));fpCode.setPadding(dp(12),dp(10),dp(12),dp(10));
+            LinearLayout.LayoutParams fpcLp=new LinearLayout.LayoutParams(-1,-2);fpcLp.topMargin=dp(10);fpcLp.bottomMargin=dp(8);fpCard.addView(fpCode,fpcLp);
             TextView fpHint=text("Criptografia ponta a ponta (E2EE) ativa neste aparelho.",12);fpHint.setTextColor(MUTED);fpCard.addView(fpHint);
-            LinearLayout.LayoutParams fplp=new LinearLayout.LayoutParams(-1,-2);fplp.bottomMargin=dp(10);
+            LinearLayout.LayoutParams fplp=new LinearLayout.LayoutParams(-1,-2);fplp.bottomMargin=dp(14);
             panel.addView(fpCard,fplp);
         }
         final Runnable[] reloadSessions=new Runnable[1];
@@ -614,9 +659,12 @@ public class MainActivity extends Activity {
             });
         };
         reloadSessions[0].run();
-        Button sessions=button("Encerrar outras sessões");panel.addView(sessions);sessions.setOnClickListener(v->revokeOtherSessions(reloadSessions[0]));
-        Button update=button("Verificar atualização do aplicativo");panel.addView(update);update.setOnClickListener(v->checkUpdate());
-        Button logout=button("Sair da conta");panel.addView(logout);
+        LinearLayout acctCard=card(16,16);
+        TextView acctHeading=text("Conta e aplicativo",14);acctHeading.setTypeface(null,Typeface.BOLD);acctHeading.setTextColor(ACCENT);acctHeading.setPadding(0,0,0,dp(10));acctCard.addView(acctHeading);
+        Button sessions=button("Encerrar outras sessões");LinearLayout.LayoutParams sbLp=new LinearLayout.LayoutParams(-1,-2);sbLp.bottomMargin=dp(8);acctCard.addView(sessions,sbLp);sessions.setOnClickListener(v->revokeOtherSessions(reloadSessions[0]));
+        Button update=button("Verificar atualização do aplicativo");LinearLayout.LayoutParams upLp=new LinearLayout.LayoutParams(-1,-2);upLp.bottomMargin=dp(8);acctCard.addView(update,upLp);update.setOnClickListener(v->checkUpdate());
+        Button logout=button("Sair da conta");logout.setTextColor(0xffffb4ab);acctCard.addView(logout,new LinearLayout.LayoutParams(-1,-2));
+        panel.addView(acctCard,new LinearLayout.LayoutParams(-1,-2));
         ScrollView settingsScroll=new ScrollView(this);settingsScroll.setFillViewport(true);
         LinearLayout settingsWrap=vertical();settingsWrap.setGravity(Gravity.CENTER_HORIZONTAL);
         settingsWrap.addView(panel,new LinearLayout.LayoutParams(constrainedWidth(680),-2));
@@ -635,21 +683,22 @@ public class MainActivity extends Activity {
         showTracked(dialog);
     }
     void chat(){
-        stopAudio();clearChatTransientState();clearSearchState();historyAnchor=0;jumpToAnchor=false;logged=true;listing=false;lastJson="";loadedTarget=-1;historySnapshot=new JSONArray();currentPinned=null;page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));top.setBackgroundColor(GREEN);
-        Button people=iconButton("‹","Conversas",GREEN);top.addView(people,new LinearLayout.LayoutParams(dp(48),dp(48)));
-        chatAvatarSlot=new FrameLayout(this);top.addView(chatAvatarSlot,new LinearLayout.LayoutParams(dp(42),dp(42)));
+        stopAudio();clearChatTransientState();clearSearchState();historyAnchor=0;jumpToAnchor=false;logged=true;listing=false;lastJson="";loadedTarget=-1;historySnapshot=new JSONArray();currentPinned=null;page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(8),dp(10),dp(8));top.setBackgroundColor(GREEN);top.setElevation(dp(4));
+        Button people=iconButton("‹","Conversas",Color.TRANSPARENT);top.addView(people,new LinearLayout.LayoutParams(dp(44),dp(44)));
+        chatAvatarSlot=new FrameLayout(this);LinearLayout.LayoutParams avLp=new LinearLayout.LayoutParams(dp(42),dp(42));avLp.leftMargin=dp(2);top.addView(chatAvatarSlot,avLp);
         refreshChatAvatar(avatarVersions.containsKey(target)?avatarVersions.get(target):0L);
-        LinearLayout names=vertical();names.setPadding(dp(12),0,0,0);status=text("Família",19);status.setTextColor(Color.WHITE);status.setTypeface(null,Typeface.BOLD);status.setSingleLine(true);status.setEllipsize(android.text.TextUtils.TruncateAt.END);names.addView(status);
-        chatSubtitle=text("FamilyChat",12);chatSubtitle.setTextColor(0xffd1ebe4);chatSubtitle.setSingleLine(true);chatSubtitle.setEllipsize(android.text.TextUtils.TruncateAt.END);names.addView(chatSubtitle);top.addView(names,new LinearLayout.LayoutParams(0,-2,1));
-        if(target>0){Button safety=iconButton("🔐","Código de segurança",GREEN);top.addView(safety,new LinearLayout.LayoutParams(dp(48),dp(48)));safety.setOnClickListener(v->showSafetyNumberDialog());}
-        Button search=iconButton("⌕","Buscar mensagens",GREEN);top.addView(search,new LinearLayout.LayoutParams(dp(48),dp(48)));search.setOnClickListener(v->searchChat());root.addView(top);
+        LinearLayout names=vertical();names.setPadding(dp(12),0,dp(6),0);status=text("Família",17);status.setTextColor(INK);status.setTypeface(null,Typeface.BOLD);status.setSingleLine(true);status.setEllipsize(android.text.TextUtils.TruncateAt.END);names.addView(status);
+        chatSubtitle=text("FamilyChat",12);chatSubtitle.setTextColor(MUTED);chatSubtitle.setSingleLine(true);chatSubtitle.setEllipsize(android.text.TextUtils.TruncateAt.END);names.addView(chatSubtitle);top.addView(names,new LinearLayout.LayoutParams(0,-2,1));
+        if(target>0){Button safety=iconButton("🔐","Código de segurança",Color.TRANSPARENT);safety.setTextSize(18);top.addView(safety,new LinearLayout.LayoutParams(dp(44),dp(44)));safety.setOnClickListener(v->showSafetyNumberDialog());}
+        Button search=iconButton("⌕","Buscar mensagens",Color.TRANSPARENT);search.setTextSize(20);top.addView(search,new LinearLayout.LayoutParams(dp(44),dp(44)));search.setOnClickListener(v->searchChat());root.addView(top);
         people.setOnClickListener(v->people());names.setOnClickListener(v->people());
         createSearchBar();
-        recentMessages=button("↓ Voltar às mensagens recentes");recentMessages.setVisibility(View.GONE);root.addView(recentMessages);recentMessages.setOnClickListener(v->closeSearch());
-        pinnedBanner=new LinearLayout(this);pinnedBanner.setOrientation(LinearLayout.HORIZONTAL);pinnedBanner.setGravity(Gravity.CENTER_VERTICAL);pinnedBanner.setBackground(rounded(0xff1a2f35,10));pinnedBanner.setPadding(dp(8),dp(6),dp(4),dp(6));
-        LinearLayout.LayoutParams pblp=new LinearLayout.LayoutParams(-1,-2);pblp.setMargins(dp(8),dp(4),dp(8),dp(2));
-        View pinStripe=new View(this);pinStripe.setBackground(rounded(ACCENT,2));
-        LinearLayout.LayoutParams pslp=new LinearLayout.LayoutParams(dp(4),dp(36));pslp.rightMargin=dp(10);pinnedBanner.addView(pinStripe,pslp);
+        recentMessages=button("↓ Voltar às mensagens recentes");recentMessages.setTextColor(ACCENT);recentMessages.setTextSize(13);recentMessages.setMinHeight(dp(40));recentMessages.setMinimumHeight(dp(40));recentMessages.setBackground(rippleStroke(SURFACE,BORDER,20));recentMessages.setVisibility(View.GONE);
+        LinearLayout.LayoutParams rmBannerLp=new LinearLayout.LayoutParams(-2,-2);rmBannerLp.gravity=Gravity.CENTER_HORIZONTAL;rmBannerLp.setMargins(dp(12),dp(8),dp(12),dp(4));root.addView(recentMessages,rmBannerLp);recentMessages.setOnClickListener(v->closeSearch());
+        pinnedBanner=new LinearLayout(this);pinnedBanner.setOrientation(LinearLayout.HORIZONTAL);pinnedBanner.setGravity(Gravity.CENTER_VERTICAL);pinnedBanner.setBackground(roundedStroke(SURFACE,BORDER,16));pinnedBanner.setPadding(dp(12),dp(8),dp(6),dp(8));pinnedBanner.setElevation(dp(2));
+        LinearLayout.LayoutParams pblp=new LinearLayout.LayoutParams(-1,-2);pblp.setMargins(dp(10),dp(8),dp(10),dp(2));
+        View pinStripe=new View(this);pinStripe.setBackground(rounded(ACCENT,3));
+        LinearLayout.LayoutParams pslp=new LinearLayout.LayoutParams(dp(3),dp(34));pslp.rightMargin=dp(10);pinnedBanner.addView(pinStripe,pslp);
         LinearLayout pinnedInfo=vertical();pinnedInfo.setPadding(0,dp(2),dp(6),dp(2));
         pinnedBannerAuthor=text("",12);pinnedBannerAuthor.setTypeface(null,Typeface.BOLD);pinnedBannerAuthor.setTextColor(ACCENT);pinnedBannerAuthor.setSingleLine(true);pinnedBannerAuthor.setEllipsize(android.text.TextUtils.TruncateAt.END);
         pinnedBannerPreview=text("",13);pinnedBannerPreview.setTextColor(MUTED);pinnedBannerPreview.setMaxLines(2);pinnedBannerPreview.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -658,18 +707,18 @@ public class MainActivity extends Activity {
         pinnedBanner.addView(pinnedInfo,new LinearLayout.LayoutParams(0,-2,1));
         Button unpinBtn=iconButton("×","Desafixar aviso",Color.TRANSPARENT);unpinBtn.setTextColor(MUTED);
         unpinBtn.setOnClickListener(v->confirmUnpinMessage());
-        pinnedBanner.addView(unpinBtn,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        pinnedBanner.addView(unpinBtn,new LinearLayout.LayoutParams(dp(42),dp(42)));
         pinnedBanner.setVisibility(View.GONE);root.addView(pinnedBanner,pblp);
         FrameLayout scrollWrap=new FrameLayout(this);
-        scroll=new ScrollView(this);scroll.setFillViewport(false);messages=vertical();messages.setPadding(dp(8),dp(6),dp(8),dp(6));scroll.addView(messages);
+        scroll=new ScrollView(this);scroll.setFillViewport(false);messages=vertical();messages.setPadding(dp(10),dp(10),dp(10),dp(10));scroll.addView(messages);
         scrollWrap.addView(scroll,new FrameLayout.LayoutParams(-1,-1));
-        scrollBottomBtn=button("↓");scrollBottomBtn.setTextColor(Color.WHITE);scrollBottomBtn.setTextSize(14);scrollBottomBtn.setTypeface(null,Typeface.BOLD);
-        scrollBottomBtn.setMinWidth(dp(48));scrollBottomBtn.setMinimumWidth(dp(48));scrollBottomBtn.setMinHeight(dp(48));scrollBottomBtn.setMinimumHeight(dp(48));
-        scrollBottomBtn.setPadding(dp(12),0,dp(12),0);scrollBottomBtn.setBackground(rounded(ACTION,24));scrollBottomBtn.setElevation(dp(4));
+        scrollBottomBtn=button("↓");scrollBottomBtn.setTextColor(INK);scrollBottomBtn.setTextSize(15);scrollBottomBtn.setTypeface(null,Typeface.BOLD);
+        scrollBottomBtn.setMinWidth(dp(46));scrollBottomBtn.setMinimumWidth(dp(46));scrollBottomBtn.setMinHeight(dp(46));scrollBottomBtn.setMinimumHeight(dp(46));
+        scrollBottomBtn.setPadding(dp(14),0,dp(14),0);scrollBottomBtn.setBackground(rippleStroke(SURFACE,BORDER,24));scrollBottomBtn.setElevation(dp(6));
         scrollBottomBtn.setContentDescription("Ir para o final da conversa");
         scrollBottomBtn.setVisibility(View.GONE);
-        FrameLayout.LayoutParams fblp=new FrameLayout.LayoutParams(-2,dp(48),Gravity.BOTTOM|Gravity.END);
-        fblp.setMargins(dp(14),dp(14),dp(14),dp(14));
+        FrameLayout.LayoutParams fblp=new FrameLayout.LayoutParams(-2,dp(46),Gravity.BOTTOM|Gravity.END);
+        fblp.setMargins(dp(16),dp(16),dp(16),dp(14));
         scrollWrap.addView(scrollBottomBtn,fblp);
         root.addView(scrollWrap,new LinearLayout.LayoutParams(-1,0,1));
         scroll.setOnScrollChangeListener((v,sx,sy,osx,osy)->updateScrollBottomButton());
@@ -680,10 +729,10 @@ public class MainActivity extends Activity {
                 if(scroll!=null&&messages!=null)scroll.smoothScrollTo(0,Math.max(0,messages.getHeight()-scroll.getHeight()));
             }
         });
-        replyBar=new LinearLayout(this);replyBar.setOrientation(LinearLayout.HORIZONTAL);replyBar.setGravity(Gravity.CENTER_VERTICAL);replyBar.setBackground(rounded(0xff1a2f35,10));replyBar.setPadding(dp(8),dp(6),dp(4),dp(6));
-        LinearLayout.LayoutParams rblp=new LinearLayout.LayoutParams(-1,-2);rblp.setMargins(dp(8),dp(4),dp(8),dp(2));
-        View accentStripe=new View(this);accentStripe.setBackground(rounded(ACCENT,2));
-        LinearLayout.LayoutParams slp=new LinearLayout.LayoutParams(dp(4),dp(36));slp.rightMargin=dp(10);replyBar.addView(accentStripe,slp);
+        replyBar=new LinearLayout(this);replyBar.setOrientation(LinearLayout.HORIZONTAL);replyBar.setGravity(Gravity.CENTER_VERTICAL);replyBar.setBackground(roundedStroke(SURFACE,BORDER,16));replyBar.setPadding(dp(12),dp(8),dp(6),dp(8));
+        LinearLayout.LayoutParams rblp=new LinearLayout.LayoutParams(-1,-2);rblp.setMargins(dp(10),dp(4),dp(10),dp(4));
+        View accentStripe=new View(this);accentStripe.setBackground(rounded(ACCENT,3));
+        LinearLayout.LayoutParams slp=new LinearLayout.LayoutParams(dp(3),dp(34));slp.rightMargin=dp(10);replyBar.addView(accentStripe,slp);
         LinearLayout replyInfo=vertical();replyInfo.setPadding(0,dp(2),dp(6),dp(2));
         replyBarAuthor=text("",13);replyBarAuthor.setTypeface(null,Typeface.BOLD);replyBarAuthor.setTextColor(ACCENT);replyBarAuthor.setSingleLine(true);replyBarAuthor.setEllipsize(android.text.TextUtils.TruncateAt.END);
         replyBarPreview=text("",13);replyBarPreview.setTextColor(MUTED);replyBarPreview.setMaxLines(2);replyBarPreview.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -692,15 +741,18 @@ public class MainActivity extends Activity {
         replyBar.addView(replyInfo,new LinearLayout.LayoutParams(0,-2,1));
         Button cancelReply=iconButton("×","Cancelar resposta",Color.TRANSPARENT);cancelReply.setTextColor(MUTED);
         cancelReply.setOnClickListener(v->clearReplyTarget());
-        replyBar.addView(cancelReply,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        replyBar.addView(cancelReply,new LinearLayout.LayoutParams(dp(42),dp(42)));
         replyBar.setVisibility(View.GONE);root.addView(replyBar,rblp);
-        important=new CheckBox(this);important.setText("Solicitar resposta");important.setTextSize(12);important.setChecked(alwaysReply());important.setButtonTintList(ColorStateList.valueOf(ACCENT));root.addView(important,new LinearLayout.LayoutParams(-1,-2));important.setMinHeight(dp(48));
-        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.BOTTOM);row.setPadding(dp(6),dp(2),dp(6),dp(6));row.setBackgroundColor(CHAT_BG);
-        LinearLayout composer=new LinearLayout(this);composer.setGravity(Gravity.CENTER_VERTICAL);composer.setBackground(rounded(SURFACE,24));composer.setPadding(dp(6),0,dp(6),0);
-        attachButton=iconButton("＋","Anexar imagem",ACTION);composer.addView(attachButton,new LinearLayout.LayoutParams(dp(48),dp(48)));
-        input=new EditText(this);input.setHint("Mensagem");input.setTextSize(16);input.setBackgroundColor(Color.TRANSPARENT);input.setPadding(dp(8),dp(10),dp(8),dp(10));input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);input.setMaxLines(4);input.setMinHeight(dp(48));composer.addView(input,new LinearLayout.LayoutParams(0,-2,1));row.addView(composer,new LinearLayout.LayoutParams(0,-2,1));
-        micButton=iconButton("🎙","Gravar áudio",ACTION);sendButton=iconButton("➤","Enviar mensagem",ACTION);
-        LinearLayout.LayoutParams action=new LinearLayout.LayoutParams(dp(48),dp(48));action.leftMargin=dp(5);row.addView(micButton,action);LinearLayout.LayoutParams action2=new LinearLayout.LayoutParams(dp(48),dp(48));action2.leftMargin=dp(5);row.addView(sendButton,action2);root.addView(row);
+        LinearLayout importantRow=new LinearLayout(this);importantRow.setOrientation(LinearLayout.HORIZONTAL);importantRow.setGravity(Gravity.CENTER_VERTICAL);importantRow.setPadding(dp(12),dp(4),dp(12),dp(2));
+        important=new CheckBox(this);important.setText("Solicitar resposta");important.setTextSize(12.5f);important.setTextColor(MUTED);important.setChecked(alwaysReply());important.setButtonTintList(ColorStateList.valueOf(ACCENT));important.setMinHeight(dp(36));important.setPadding(dp(4),dp(4),dp(12),dp(4));important.setBackground(roundedStroke(SURFACE,BORDER,18));
+        importantRow.addView(important,new LinearLayout.LayoutParams(-2,-2));
+        root.addView(importantRow,new LinearLayout.LayoutParams(-1,-2));
+        LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.BOTTOM);row.setPadding(dp(10),dp(6),dp(10),dp(10));row.setBackgroundColor(CHAT_BG);
+        LinearLayout composer=new LinearLayout(this);composer.setGravity(Gravity.CENTER_VERTICAL);composer.setBackground(roundedStroke(SURFACE,BORDER,26));composer.setPadding(dp(6),dp(4),dp(8),dp(4));
+        attachButton=iconButton("＋","Anexar imagem",SURFACE_ALT);attachButton.setTextColor(ACCENT);attachButton.setTextSize(20);composer.addView(attachButton,new LinearLayout.LayoutParams(dp(42),dp(42)));
+        input=new EditText(this);input.setHint("Mensagem");input.setHintTextColor(MUTED);input.setTextColor(INK);input.setTextSize(16);input.setBackgroundColor(Color.TRANSPARENT);input.setPadding(dp(12),dp(10),dp(10),dp(10));input.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);input.setMaxLines(4);input.setMinHeight(dp(46));composer.addView(input,new LinearLayout.LayoutParams(0,-2,1));row.addView(composer,new LinearLayout.LayoutParams(0,-2,1));
+        micButton=iconButton("🎙","Gravar áudio",SURFACE_ALT);micButton.setTextColor(ACCENT);sendButton=iconButton("➤","Enviar mensagem",ACTION);sendButton.setTextColor(Color.WHITE);
+        LinearLayout.LayoutParams action=new LinearLayout.LayoutParams(dp(48),dp(48));action.leftMargin=dp(8);row.addView(micButton,action);LinearLayout.LayoutParams action2=new LinearLayout.LayoutParams(dp(48),dp(48));action2.leftMargin=dp(8);row.addView(sendButton,action2);root.addView(row);
         sendButton.setVisibility(View.GONE);
         input.addTextChangedListener(new android.text.TextWatcher(){
             public void beforeTextChanged(CharSequence s,int a,int c,int f){}
@@ -750,63 +802,74 @@ public class MainActivity extends Activity {
         return "Enviada • aguardando entrega";
     }
     void showRequests(JSONObject data){
-        ScrollView sc=new ScrollView(this);LinearLayout panel=vertical();panel.setPadding(dp(16),dp(8),dp(16),dp(12));sc.addView(panel);
+        ScrollView sc=new ScrollView(this);LinearLayout panel=vertical();panel.setPadding(dp(18),dp(12),dp(18),dp(14));sc.addView(panel);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Solicitações de resposta").setView(sc).setPositiveButton("Fechar",null).create();
         for(String section:new String[]{"received","sent"}){
             boolean incoming=section.equals("received");JSONArray rows=data.optJSONArray(section);
-            TextView title=text(incoming?"Recebidas":"Enviadas",18);title.setTextColor(ACCENT);title.setTypeface(null,Typeface.BOLD);title.setPadding(0,dp(12),0,dp(8));panel.addView(title);
-            if(rows==null||rows.length()==0){panel.addView(text("Nenhuma solicitação.",14));continue;}
+            TextView title=text(incoming?"Recebidas":"Enviadas",15);title.setTextColor(ACCENT);title.setTypeface(null,Typeface.BOLD);title.setPadding(dp(2),dp(12),0,dp(8));panel.addView(title);
+            if(rows==null||rows.length()==0){TextView empty=text("Nenhuma solicitação.",14);empty.setTextColor(MUTED);empty.setPadding(dp(2),0,0,dp(6));panel.addView(empty);continue;}
             for(int j=0;j<rows.length();j++){
                 JSONObject r=rows.optJSONObject(j);if(r==null)continue;long mid=r.optLong("id"),dest=r.optLong("target")==0?0:incoming?r.optLong("sender"):r.optLong("target");
                 String name=dest==0?"Família":incoming?r.optString("sender_name"):r.optString("recipient_name");
-                LinearLayout card=vertical();card.setBackground(rounded(SURFACE,12));card.setPadding(dp(12),dp(10),dp(12),dp(10));
-                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.bottomMargin=dp(8);panel.addView(card,lp);
+                LinearLayout cardBox=card(14,12);
+                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.bottomMargin=dp(10);panel.addView(cardBox,lp);
                 String who=incoming?"De "+r.optString("sender_name"):"Para "+r.optString("recipient_name");
-                TextView person=text(who+(dest==0?" • Família":""),15);person.setTypeface(null,Typeface.BOLD);card.addView(person);
-                TextView body=text(r.optString("body"),15);body.setMaxLines(3);body.setEllipsize(android.text.TextUtils.TruncateAt.END);card.addView(body);
-                TextView state=text(requestStatus(r)+" • "+new SimpleDateFormat("dd/MM HH:mm",Locale.getDefault()).format(new Date(r.optLong("created")*1000)),12);state.setTextColor(r.optLong("replied")>0?ACCENT:0xffffcc80);card.addView(state);
-                if(incoming&&r.optLong("replied")==0){Button answer=button("Responder");card.addView(answer);answer.setOnClickListener(v->{if(!logged||!listing||busy)return;dialog.dismiss();target=dest;targetName=name;setReplyTarget(mid,ChatPresentation.replyAuthorLabel(false,r.optString("sender_name","")),ChatPresentation.replySnippet("",r.optString("body","")));chat();});}
+                TextView person=text(who+(dest==0?" • Família":""),15);person.setTypeface(null,Typeface.BOLD);cardBox.addView(person);
+                TextView body=text(r.optString("body"),14);body.setTextColor(INK);body.setMaxLines(3);body.setEllipsize(android.text.TextUtils.TruncateAt.END);body.setPadding(0,dp(4),0,dp(4));cardBox.addView(body);
+                TextView state=text(requestStatus(r)+" • "+new SimpleDateFormat("dd/MM HH:mm",Locale.getDefault()).format(new Date(r.optLong("created")*1000)),12);state.setTextColor(r.optLong("replied")>0?ACCENT:0xffffcc80);cardBox.addView(state);
+                if(incoming&&r.optLong("replied")==0){Button answer=primaryButton("Responder");answer.setMinHeight(dp(44));answer.setMinimumHeight(dp(44));LinearLayout.LayoutParams alp=new LinearLayout.LayoutParams(-1,-2);alp.topMargin=dp(10);cardBox.addView(answer,alp);answer.setOnClickListener(v->{if(!logged||!listing||busy)return;dialog.dismiss();target=dest;targetName=name;setReplyTarget(mid,ChatPresentation.replyAuthorLabel(false,r.optString("sender_name","")),ChatPresentation.replySnippet("",r.optString("body","")));chat();});}
             }
         }
-        TextView info=text("Até 100 registros por seção, com pendências primeiro. Uma resposta vinculada resolve somente o pedido escolhido.",12);info.setTextColor(MUTED);panel.addView(info);
+        TextView info=text("Até 100 registros por seção, com pendências primeiro. Uma resposta vinculada resolve somente o pedido escolhido.",12);info.setTextColor(MUTED);info.setPadding(0,dp(8),0,0);panel.addView(info);
         showTracked(dialog);
     }
     void showFamily(JSONObject data){
-        ScrollView sc=new ScrollView(this);sc.setFillViewport(true);LinearLayout panel=vertical();panel.setPadding(dp(18),dp(8),dp(18),dp(12));
+        ScrollView sc=new ScrollView(this);sc.setFillViewport(true);LinearLayout panel=vertical();panel.setPadding(dp(18),dp(12),dp(18),dp(14));
         LinearLayout famWrap=vertical();famWrap.setGravity(Gravity.CENTER_HORIZONTAL);
         famWrap.addView(panel,new LinearLayout.LayoutParams(constrainedWidth(680),-2));
         sc.addView(famWrap);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Gerenciar família").setView(sc).setNegativeButton("Fechar",null).create();
-        panel.addView(text("Convide alguém da sua família",17));
+        LinearLayout inviteCard=card(16,16);
+        TextView invHeading=text("Convide alguém da sua família",15);invHeading.setTypeface(null,Typeface.BOLD);invHeading.setTextColor(ACCENT);invHeading.setPadding(0,0,0,dp(10));inviteCard.addView(invHeading);
         EditText name=field("Nome",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_CAP_WORDS);
         EditText mail=field("E-mail",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);
-        panel.addView(name);panel.addView(mail);Button create=button("Gerar convite");panel.addView(create);
+        LinearLayout.LayoutParams fg1=new LinearLayout.LayoutParams(-1,-2);fg1.bottomMargin=dp(10);inviteCard.addView(name,fg1);
+        LinearLayout.LayoutParams fg2=new LinearLayout.LayoutParams(-1,-2);fg2.bottomMargin=dp(12);inviteCard.addView(mail,fg2);
+        Button create=primaryButton("Gerar convite");inviteCard.addView(create,new LinearLayout.LayoutParams(-1,-2));
         create.setOnClickListener(v->createInvite(dialog,create,name.getText().toString().trim(),mail.getText().toString().trim()));
-        TextView membersTitle=text("Usuários da família",18);membersTitle.setTypeface(null,Typeface.BOLD);membersTitle.setPadding(0,dp(12),0,0);panel.addView(membersTitle);
+        LinearLayout.LayoutParams icLp=new LinearLayout.LayoutParams(-1,-2);icLp.bottomMargin=dp(14);panel.addView(inviteCard,icLp);
+        TextView membersTitle=text("Usuários da família",15);membersTitle.setTextColor(ACCENT);membersTitle.setTypeface(null,Typeface.BOLD);membersTitle.setPadding(dp(2),dp(4),0,dp(8));panel.addView(membersTitle);
         JSONArray members=data.optJSONArray("members");
         if(members!=null)for(int i=0;i<members.length();i++){
             JSONObject m=members.optJSONObject(i);if(m==null)continue;
             boolean admin=m.optInt("admin")!=0,disabled=m.optInt("disabled")!=0;
-            panel.addView(text(m.optString("name")+" • "+(admin?"Administrador":disabled?"Bloqueado":"Ativo"),16));
-            panel.addView(text(m.optString("email"),13));
-            if(!admin){Button action=button(disabled?"Reativar usuário":"Bloquear usuário");panel.addView(action);
-                action.setOnClickListener(v->new AlertDialog.Builder(this).setTitle(disabled?"Reativar usuário?":"Bloquear usuário?")
+            LinearLayout mCard=card(14,12);LinearLayout.LayoutParams mLp=new LinearLayout.LayoutParams(-1,-2);mLp.bottomMargin=dp(10);
+            TextView mName=text(m.optString("name")+" • "+(admin?"Administrador":disabled?"Bloqueado":"Ativo"),15);mName.setTypeface(null,Typeface.BOLD);mCard.addView(mName);
+            TextView mMail=text(m.optString("email"),13);mMail.setTextColor(MUTED);mMail.setPadding(0,dp(2),0,dp(8));mCard.addView(mMail);
+            if(!admin){Button action=button(disabled?"Reativar usuário":"Bloquear usuário");LinearLayout.LayoutParams abLp=new LinearLayout.LayoutParams(-1,-2);abLp.bottomMargin=dp(8);mCard.addView(action,abLp);
+                action.setOnClickListener(v->showTracked(new AlertDialog.Builder(this).setTitle(disabled?"Reativar usuário?":"Bloquear usuário?")
                     .setMessage(disabled?"O usuário poderá entrar novamente.":"O acesso e as sessões deste usuário serão revogados.")
-                    .setNegativeButton("Voltar",null).setPositiveButton("Confirmar",(d,w)->adminChange(dialog,action,"/v1/admin/member","id",m.optLong("id"),"disabled",!disabled)).show());
-                if(!disabled){Button recovery=button("Gerar código de recuperação");panel.addView(recovery);recovery.setOnClickListener(v->issueRecovery(m.optLong("id"),m.optString("name")));}}
+                    .setNegativeButton("Voltar",null).setPositiveButton("Confirmar",(d,w)->adminChange(dialog,action,"/v1/admin/member","id",m.optLong("id"),"disabled",!disabled)).create()));
+                if(!disabled){Button recovery=button("Gerar código de recuperação");mCard.addView(recovery,new LinearLayout.LayoutParams(-1,-2));recovery.setOnClickListener(v->issueRecovery(m.optLong("id"),m.optString("name")));}}
+            panel.addView(mCard,mLp);
         }
-        TextView invitesTitle=text("Convites",18);invitesTitle.setTypeface(null,Typeface.BOLD);invitesTitle.setPadding(0,dp(12),0,0);panel.addView(invitesTitle);
+        TextView invitesTitle=text("Convites",15);invitesTitle.setTextColor(ACCENT);invitesTitle.setTypeface(null,Typeface.BOLD);invitesTitle.setPadding(dp(2),dp(6),0,dp(8));panel.addView(invitesTitle);
         JSONArray invites=data.optJSONArray("invites");
-        if(invites==null||invites.length()==0)panel.addView(text("Nenhum convite pendente.",14));
+        if(invites==null||invites.length()==0){TextView noInv=text("Nenhum convite pendente.",14);noInv.setTextColor(MUTED);panel.addView(noInv);}
         else for(int i=0;i<invites.length();i++){
             JSONObject invite=invites.optJSONObject(i);if(invite==null)continue;
             String email=invite.optString("email"),person=invite.optString("name");
             boolean expired=invite.optLong("expires")<=System.currentTimeMillis()/1000;
-            panel.addView(text((person.isEmpty()?email:person)+" • "+(expired?"Expirado":"Pendente"),16));
-            if(!person.isEmpty())panel.addView(text(email,13));
-            LinearLayout actions=new LinearLayout(this);Button resend=button("Reenviar"),cancel=button("Cancelar");actions.addView(resend,new LinearLayout.LayoutParams(0,-2,1));actions.addView(cancel,new LinearLayout.LayoutParams(0,-2,1));panel.addView(actions);
-            resend.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Renovar convite?").setMessage("O código anterior deixará de funcionar.").setNegativeButton("Voltar",null).setPositiveButton("Renovar",(d,w)->createInvite(dialog,resend,person.isEmpty()?email.split("@")[0]:person,email)).show());
-            cancel.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Cancelar convite?").setNegativeButton("Voltar",null).setPositiveButton("Cancelar convite",(d,w)->adminChange(dialog,cancel,"/v1/admin/cancel","email",email)).show());
+            LinearLayout iCard=card(14,12);LinearLayout.LayoutParams iLp=new LinearLayout.LayoutParams(-1,-2);iLp.bottomMargin=dp(10);
+            TextView iTitle=text((person.isEmpty()?email:person)+" • "+(expired?"Expirado":"Pendente"),15);iTitle.setTypeface(null,Typeface.BOLD);iCard.addView(iTitle);
+            if(!person.isEmpty()){TextView iMail=text(email,13);iMail.setTextColor(MUTED);iMail.setPadding(0,dp(2),0,dp(8));iCard.addView(iMail);}
+            LinearLayout actions=new LinearLayout(this);Button resend=button("Reenviar"),cancel=button("Cancelar");cancel.setTextColor(0xffffb4ab);
+            LinearLayout.LayoutParams rLp=new LinearLayout.LayoutParams(0,-2,1);rLp.rightMargin=dp(6);
+            LinearLayout.LayoutParams cLp=new LinearLayout.LayoutParams(0,-2,1);cLp.leftMargin=dp(6);
+            actions.addView(resend,rLp);actions.addView(cancel,cLp);iCard.addView(actions);
+            resend.setOnClickListener(v->showTracked(new AlertDialog.Builder(this).setTitle("Renovar convite?").setMessage("O código anterior deixará de funcionar.").setNegativeButton("Voltar",null).setPositiveButton("Renovar",(d,w)->createInvite(dialog,resend,person.isEmpty()?email.split("@")[0]:person,email)).create()));
+            cancel.setOnClickListener(v->showTracked(new AlertDialog.Builder(this).setTitle("Cancelar convite?").setNegativeButton("Voltar",null).setPositiveButton("Cancelar convite",(d,w)->adminChange(dialog,cancel,"/v1/admin/cancel","email",email)).create()));
+            panel.addView(iCard,iLp);
         }
         showTracked(dialog);
     }
@@ -846,14 +909,14 @@ public class MainActivity extends Activity {
         stopTypingSilently();
         if(input!=null){android.view.inputmethod.InputMethodManager keyboard=getSystemService(android.view.inputmethod.InputMethodManager.class);keyboard.hideSoftInputFromWindow(input.getWindowToken(),0);}
         stopAudio();logged=true;listing=true;messages=null;scroll=null;input=null;important=null;replyBar=null;replyBarAuthor=null;replyBarPreview=null;currentPinned=null;pinnedBanner=null;pinnedBannerAuthor=null;pinnedBannerPreview=null;chatSubtitle=null;chatAvatarSlot=null;scrollBottomBtn=null;clearReplyTarget();clearChatTransientState();listJson="";page();root.setBackgroundColor(BG);
-        LinearLayout header=new LinearLayout(this);header.setPadding(dp(16),dp(8),dp(8),dp(8));header.setBackgroundColor(GREEN);header.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams brandParams=new LinearLayout.LayoutParams(dp(46),dp(46));brandParams.rightMargin=dp(10);header.addView(brandLogo(),brandParams);
-        TextView title=text("FamilyChat",24);title.setTextColor(Color.WHITE);title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(48),1));title.setGravity(Gravity.CENTER_VERTICAL);
-        Button settingsButton=iconButton("⋮","Menu de opções",GREEN);header.addView(settingsButton,new LinearLayout.LayoutParams(dp(48),dp(48)));root.addView(header);
+        LinearLayout header=new LinearLayout(this);header.setPadding(dp(16),dp(10),dp(10),dp(10));header.setBackgroundColor(GREEN);header.setGravity(Gravity.CENTER_VERTICAL);header.setElevation(dp(4));
+        LinearLayout.LayoutParams brandParams=new LinearLayout.LayoutParams(dp(42),dp(42));brandParams.rightMargin=dp(12);header.addView(brandLogo(),brandParams);
+        TextView title=text("FamilyChat",21);title.setTextColor(INK);title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(44),1));title.setGravity(Gravity.CENTER_VERTICAL);
+        Button settingsButton=iconButton("⋮","Menu de opções",Color.TRANSPARENT);header.addView(settingsButton,new LinearLayout.LayoutParams(dp(44),dp(44)));root.addView(header);
         final boolean[] admin={false};
         settingsButton.setOnClickListener(v->{if(!logged||!listing)return;PopupMenu menu=new PopupMenu(this,settingsButton);menu.getMenu().add(0,3,0,"Solicitações de resposta");menu.getMenu().add(0,1,1,"Configurações");if(admin[0])menu.getMenu().add(0,2,2,"Gerenciar família");menu.getMenu().add(0,4,3,"Sobre");menu.setOnMenuItemClickListener(item->{if(item.getItemId()==3){requestCenter();return true;}if(item.getItemId()==1){settings();return true;}if(item.getItemId()==2&&admin[0]){family();return true;}if(item.getItemId()==4){about();return true;}return false;});menu.show();});
-        TextView section=text("Conversas",18);section.setTextColor(ACCENT);section.setTypeface(null,Typeface.BOLD);section.setPadding(dp(16),dp(14),dp(16),dp(12));root.addView(section);
-        ScrollView list=new ScrollView(this);conversationRows=vertical();list.addView(conversationRows);root.addView(list,new LinearLayout.LayoutParams(-1,0,1));
+        TextView section=text("Conversas",14);section.setTextColor(ACCENT);section.setTypeface(null,Typeface.BOLD);section.setLetterSpacing(0.04f);section.setPadding(dp(18),dp(14),dp(18),dp(8));root.addView(section);
+        ScrollView list=new ScrollView(this);conversationRows=vertical();conversationRows.setPadding(dp(10),dp(2),dp(10),dp(16));list.addView(conversationRows);root.addView(list,new LinearLayout.LayoutParams(-1,0,1));
         TextView loading=text("Carregando conversas…",14);loading.setPadding(dp(16),dp(16),dp(16),dp(16));conversationRows.addView(loading);
         LinearLayout current=conversationRows;String session=Api.token(this);
         io.execute(()->{try{
@@ -885,15 +948,16 @@ public class MainActivity extends Activity {
         String raw=list.toString();if(raw.equals(listJson))return;listJson=raw;conversationRows.removeAllViews();long uid=Api.prefs(this).getLong("uid",0);
         for(int i=0;i<list.length();i++){
             JSONObject c=list.optJSONObject(i);if(c==null)continue;long id=c.optLong("id");String name=c.optString("name");int unread=c.optInt("unread");long avUp=c.optLong("avatar_updated",0);avatarVersions.put(id,avUp);JSONObject last=c.optJSONObject("last");
-            LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(14),dp(12),dp(14),dp(12));row.setBackgroundResource(android.R.drawable.list_selector_background);
-            View avatar=contactAvatar(id,name,22,avUp);row.addView(avatar,new LinearLayout.LayoutParams(dp(52),dp(52)));
-            LinearLayout middle=vertical();middle.setPadding(dp(12),0,dp(8),0);TextView title=text(name,17);title.setTypeface(null,Typeface.BOLD);middle.addView(title);
+            LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(14),dp(12),dp(14),dp(12));row.setBackground(rippleRounded(SURFACE,18));
+            View avatar=contactAvatar(id,name,22,avUp);row.addView(avatar,new LinearLayout.LayoutParams(dp(54),dp(54)));
+            LinearLayout middle=vertical();middle.setPadding(dp(14),0,dp(10),0);TextView title=text(name,16);title.setTypeface(null,Typeface.BOLD);title.setTextColor(INK);middle.addView(title);
             String preview=last==null?(id==0?"Grupo da família":"Iniciar conversa"):ChatPresentation.conversationPreview(last.optString("media_kind",""),last.optString("body",""),last.optLong("sender")==uid,id==0,last.optString("sender_name",""));
-            TextView detail=text(preview,14);detail.setTextColor(MUTED);detail.setSingleLine(true);detail.setEllipsize(android.text.TextUtils.TruncateAt.END);middle.addView(detail);row.addView(middle,new LinearLayout.LayoutParams(0,-2,1));
+            TextView detail=text(preview,14);detail.setTextColor(MUTED);detail.setSingleLine(true);detail.setEllipsize(android.text.TextUtils.TruncateAt.END);detail.setPadding(0,dp(3),0,0);middle.addView(detail);row.addView(middle,new LinearLayout.LayoutParams(0,-2,1));
             LinearLayout right=vertical();right.setGravity(Gravity.END);if(last!=null){long when=last.optLong("created")*1000;String fmt=new SimpleDateFormat("yyyyMMdd",Locale.getDefault()).format(new Date(when)).equals(new SimpleDateFormat("yyyyMMdd",Locale.getDefault()).format(new Date()))?"HH:mm":"dd/MM";TextView time=text(new SimpleDateFormat(fmt,Locale.getDefault()).format(new Date(when)),12);time.setTextColor(unread>0?ACCENT:MUTED);right.addView(time);}
-            if(unread>0){TextView count=text(unread>99?"99+":String.valueOf(unread),12);count.setTextColor(BG);count.setGravity(Gravity.CENTER);count.setBackground(rounded(ACCENT,13));count.setPadding(dp(6),0,dp(6),0);LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-2,dp(24));cp.topMargin=dp(5);right.addView(count,cp);}
-            row.addView(right);row.setOnClickListener(v->{target=id;targetName=name;clearReplyTarget();chat();});conversationRows.addView(row);
-            View line=new View(this);line.setBackgroundColor(0xff27363d);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(1));lp.leftMargin=dp(78);conversationRows.addView(line,lp);
+            if(unread>0){TextView count=text(unread>99?"99+":String.valueOf(unread),12);count.setTextColor(BG);count.setTypeface(null,Typeface.BOLD);count.setGravity(Gravity.CENTER);count.setMinWidth(dp(24));count.setBackground(rounded(ACCENT,14));count.setPadding(dp(7),0,dp(7),0);LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-2,dp(24));cp.topMargin=dp(6);right.addView(count,cp);}
+            row.addView(right);row.setOnClickListener(v->{target=id;targetName=name;clearReplyTarget();chat();});
+            LinearLayout.LayoutParams rowLp=new LinearLayout.LayoutParams(-1,-2);rowLp.bottomMargin=dp(7);
+            conversationRows.addView(row,rowLp);
         }
     }
     void about(){
@@ -968,18 +1032,20 @@ public class MainActivity extends Activity {
         }catch(Exception e){runOnUiThread(()->error(e));}});
     }
     void createSearchBar(){
-        searchBar=new LinearLayout(this);searchBar.setGravity(Gravity.CENTER_VERTICAL);searchBar.setBackgroundColor(GREEN);
-        Button back=iconButton("‹","Fechar busca",GREEN);searchBar.addView(back,new LinearLayout.LayoutParams(dp(48),dp(48)));back.setOnClickListener(v->closeSearch());
-        searchInput=field("Buscar na conversa",InputType.TYPE_CLASS_TEXT);searchInput.setTextSize(16);searchInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        searchBar=new LinearLayout(this);searchBar.setGravity(Gravity.CENTER_VERTICAL);searchBar.setBackground(roundedStroke(SURFACE,BORDER,18));searchBar.setPadding(dp(6),dp(4),dp(6),dp(4));
+        Button back=iconButton("‹","Fechar busca",Color.TRANSPARENT);searchBar.addView(back,new LinearLayout.LayoutParams(dp(42),dp(42)));back.setOnClickListener(v->closeSearch());
+        searchInput=new EditText(this);searchInput.setHint("Buscar na conversa");searchInput.setHintTextColor(MUTED);searchInput.setTextColor(INK);searchInput.setTextSize(15.5f);searchInput.setSingleLine(true);searchInput.setBackgroundColor(Color.TRANSPARENT);searchInput.setPadding(dp(8),dp(8),dp(8),dp(8));searchInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
         searchInput.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(120)});
-        searchBar.addView(searchInput,new LinearLayout.LayoutParams(0,dp(48),1));
-        searchCount=text("",12);searchCount.setGravity(Gravity.CENTER);searchBar.addView(searchCount,new LinearLayout.LayoutParams(-2,dp(48)));
-        searchOlder=iconButton("↑","Resultado anterior, mais antigo",GREEN);searchNewer=iconButton("↓","Próximo resultado, mais recente",GREEN);
-        searchBar.addView(searchOlder,new LinearLayout.LayoutParams(dp(48),dp(48)));searchBar.addView(searchNewer,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        searchBar.addView(searchInput,new LinearLayout.LayoutParams(0,dp(44),1));
+        searchCount=text("",12);searchCount.setTextColor(MUTED);searchCount.setGravity(Gravity.CENTER);searchCount.setPadding(dp(4),0,dp(4),0);searchBar.addView(searchCount,new LinearLayout.LayoutParams(-2,dp(44)));
+        searchOlder=iconButton("↑","Resultado anterior, mais antigo",Color.TRANSPARENT);searchNewer=iconButton("↓","Próximo resultado, mais recente",Color.TRANSPARENT);
+        searchBar.addView(searchOlder,new LinearLayout.LayoutParams(dp(42),dp(42)));searchBar.addView(searchNewer,new LinearLayout.LayoutParams(dp(42),dp(42)));
         searchOlder.setOnClickListener(v->moveSearch(-1));searchNewer.setOnClickListener(v->moveSearch(1));
         searchInput.addTextChangedListener(new android.text.TextWatcher(){public void beforeTextChanged(CharSequence s,int start,int count,int after){}public void onTextChanged(CharSequence s,int start,int before,int count){scheduleSearch(s.toString().trim(),false);}public void afterTextChanged(android.text.Editable e){}});
         searchInput.setOnEditorActionListener((v,action,event)->{if(action!=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH)return false;hideSearchKeyboard();String q=searchInput.getText().toString().trim();if(!q.equals(searchTerm)||searchHits.isEmpty())scheduleSearch(q,true);else if(searchIndex>=0)openSearchResult(searchHits.get(searchIndex));return true;});
-        searchBar.setVisibility(View.GONE);root.addView(searchBar);updateSearchControls("");
+        searchBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams sblp=new LinearLayout.LayoutParams(-1,-2);sblp.setMargins(dp(10),dp(8),dp(10),dp(4));
+        root.addView(searchBar,sblp);updateSearchControls("");
     }
     void searchChat(){
         top.setVisibility(View.GONE);searchBar.setVisibility(View.VISIBLE);searchInput.requestFocus();
@@ -1251,15 +1317,13 @@ public class MainActivity extends Activity {
                     LinearLayout panel=vertical();panel.setPadding(dp(16),dp(10),dp(16),dp(8));sc.addView(panel);
                     ImageView photo=new ImageView(this);photo.setImageBitmap(preview);photo.setAdjustViewBounds(true);photo.setMaxHeight(dp(300));photo.setContentDescription("Prévia da foto a enviar");
                     panel.addView(photo,new LinearLayout.LayoutParams(-1,-2));
-                    EditText captionInput=new EditText(this);
-                    captionInput.setHint("Adicionar legenda (opcional)");
+                    EditText captionInput=field("Adicionar legenda (opcional)",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+                    captionInput.setSingleLine(false);
                     captionInput.setText(draft);
                     captionInput.setSelection(draft.length());
-                    captionInput.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
                     captionInput.setMaxLines(4);
-                    captionInput.setMinHeight(dp(48));
                     captionInput.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4000)});
-                    LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-1,-2);cp.topMargin=dp(10);
+                    LinearLayout.LayoutParams cp=new LinearLayout.LayoutParams(-1,-2);cp.topMargin=dp(12);
                     panel.addView(captionInput,cp);
                     AlertDialog confirm=new AlertDialog.Builder(this).setTitle("Enviar foto").setView(sc).setNegativeButton("Cancelar",null).setPositiveButton("Enviar",(d,w)->sendMedia("image",bytes,captionInput.getText().toString().trim(),dest,parent,flag,UUID.randomUUID().toString(),session,draft)).create();
                     confirm.setOnDismissListener(d->{photo.setImageDrawable(null);if(preview!=null)preview.recycle();});showTracked(confirm);});
@@ -1347,17 +1411,17 @@ public class MainActivity extends Activity {
     void imageBubble(LinearLayout bubble,long id,String body){
         String key=Api.prefs(this).getLong("uid",0)+":"+id;Bitmap cached=imageCache.get(key);
         String cap=ChatPresentation.imageCaption(body);
-        ImageView image=new ImageView(this);image.setAdjustViewBounds(true);image.setMaxWidth(dp(248));image.setMaxHeight(dp(260));image.setContentDescription(cap.isEmpty()?"Imagem recebida":cap);
-        if(cached!=null){image.setImageBitmap(cached);bubble.addView(image);image.setOnClickListener(v->showImage(id,cached,cap));}
+        ImageView image=new ImageView(this);image.setAdjustViewBounds(true);image.setMaxWidth(dp(256));image.setMaxHeight(dp(270));image.setBackground(rounded(CHAT_BG,16));image.setClipToOutline(true);image.setContentDescription(cap.isEmpty()?"Imagem recebida":cap);
+        if(cached!=null){image.setImageBitmap(cached);LinearLayout.LayoutParams ilp=new LinearLayout.LayoutParams(-2,-2);ilp.topMargin=dp(4);bubble.addView(image,ilp);image.setOnClickListener(v->showImage(id,cached,cap));}
         else{
-            Button open=button("📷 Ver imagem");bubble.addView(open);
+            Button open=button("📷 Ver imagem");LinearLayout.LayoutParams olp=new LinearLayout.LayoutParams(-2,-2);olp.topMargin=dp(6);bubble.addView(open,olp);
             open.setOnClickListener(v->{if(loadingImages.contains(key))return;loadingImages.add(key);open.setEnabled(false);String token=Api.token(this);long dest=target;
                 mediaIo.execute(()->{try{byte[] bytes=fetchMedia(id,token);BitmapFactory.Options o=new BitmapFactory.Options();o.inJustDecodeBounds=true;BitmapFactory.decodeByteArray(bytes,0,bytes.length,o);if(o.outWidth<=0||o.outHeight<=0)throw new IOException("Imagem inválida");o.inSampleSize=1;while(Math.max(o.outWidth,o.outHeight)/o.inSampleSize>1600)o.inSampleSize*=2;o.inJustDecodeBounds=false;Bitmap bmp=BitmapFactory.decodeByteArray(bytes,0,bytes.length,o);if(bmp==null)throw new IOException("Imagem inválida");
                     runOnUiThread(()->{loadingImages.remove(key);open.setEnabled(true);if(!logged||listing||!visible||target!=dest||!token.equals(Api.token(this))){bmp.recycle();return;}imageCache.put(key,bmp);lastJson="";load();showImage(id,bmp,cap);});
                 }catch(Exception e){runOnUiThread(()->{loadingImages.remove(key);open.setEnabled(true);error(e);});}});});
         }
         if(!cap.isEmpty()){
-            TextView capView=text(cap,15);capView.setMaxWidth(dp(260));capView.setPadding(0,dp(6),0,0);
+            TextView capView=text(cap,15);capView.setMaxWidth(bubbleMaxWidth()-dp(28));capView.setLineSpacing(0,1.16f);capView.setPadding(0,dp(8),0,dp(2));
             highlightSearch(capView,cap);
             bubble.addView(capView);
         }
@@ -1445,23 +1509,23 @@ public class MainActivity extends Activity {
         }catch(Exception e){runOnUiThread(()->error(e));}});
     }
     void audioBubble(LinearLayout bubble,long mid){
-        LinearLayout voice=new LinearLayout(this);voice.setGravity(Gravity.CENTER_VERTICAL);voice.setMinimumWidth(dp(240));
-        Button play=iconButton("▶","Reproduzir áudio",ACTION);
-        LinearLayout center=vertical();center.setPadding(dp(8),0,dp(8),0);
+        LinearLayout voice=new LinearLayout(this);voice.setGravity(Gravity.CENTER_VERTICAL);voice.setMinimumWidth(dp(244));voice.setPadding(0,dp(4),0,dp(4));
+        Button play=iconButton("▶","Reproduzir áudio",ACTION);play.setTextSize(17);
+        LinearLayout center=vertical();center.setPadding(dp(10),0,dp(10),0);
         SeekBar seek=new SeekBar(this);
         seek.setProgressTintList(ColorStateList.valueOf(ACCENT));
         seek.setThumbTintList(ColorStateList.valueOf(ACCENT));
         seek.setContentDescription("Posição do áudio");
         seek.setMax(1000);
-        TextView time=text("Mensagem de voz",11);time.setTextColor(MUTED);
-        center.addView(seek,new LinearLayout.LayoutParams(-1,dp(48)));
+        TextView time=text("Mensagem de voz",11);time.setTextColor(MUTED);time.setPadding(dp(4),0,0,0);
+        center.addView(seek,new LinearLayout.LayoutParams(-1,dp(36)));
         center.addView(time,new LinearLayout.LayoutParams(-1,-2));
         Button speed=button(ChatPresentation.speedLabel(audioSpeedIndex));
         speed.setContentDescription("Velocidade de reprodução");
-        speed.setTextSize(12);speed.setTextColor(INK);speed.setMinWidth(dp(48));speed.setMinimumWidth(dp(48));speed.setMinHeight(dp(48));speed.setMinimumHeight(dp(48));speed.setPadding(dp(6),0,dp(6),0);speed.setBackground(rounded(0xff293a40,10));
-        voice.addView(play,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        speed.setTextSize(12);speed.setTextColor(INK);speed.setMinWidth(dp(44));speed.setMinimumWidth(dp(44));speed.setMinHeight(dp(36));speed.setMinimumHeight(dp(36));speed.setPadding(dp(10),0,dp(10),0);speed.setBackground(rippleStroke(SURFACE_ALT,BORDER,16));
+        voice.addView(play,new LinearLayout.LayoutParams(dp(42),dp(42)));
         voice.addView(center,new LinearLayout.LayoutParams(0,-2,1));
-        voice.addView(speed,new LinearLayout.LayoutParams(-2,dp(48)));
+        voice.addView(speed,new LinearLayout.LayoutParams(-2,dp(36)));
         bubble.addView(voice,new LinearLayout.LayoutParams(-1,-2));
         AudioRowViews row=new AudioRowViews();row.play=play;row.seek=seek;row.time=time;row.speed=speed;
         audioRowViews.put(mid,row);
@@ -1748,11 +1812,10 @@ public class MainActivity extends Activity {
         if(isImage){
             TextView hint=text("Deixe em branco para remover a legenda da foto.",13);hint.setTextColor(MUTED);hint.setPadding(0,0,0,dp(6));panel.addView(hint);
         }
-        EditText edit=new EditText(this);
-        edit.setHint(isImage?"Legenda (opcional)":"Mensagem");
+        EditText edit=field(isImage?"Legenda (opcional)":"Mensagem",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        edit.setSingleLine(false);
         edit.setText(initial);edit.setSelection(initial.length());
-        edit.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
-        edit.setMaxLines(5);edit.setMinHeight(dp(48));
+        edit.setMaxLines(5);
         edit.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4000)});
         panel.addView(edit,new LinearLayout.LayoutParams(-1,-2));
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle(isImage?"Editar legenda":"Editar mensagem").setView(panel).setNegativeButton("Cancelar",null).setPositiveButton("Salvar",null).create();
@@ -1933,10 +1996,10 @@ public class MainActivity extends Activity {
                 panel.addView(whoView);
             }
         }
-        Button repBtn=button("Responder");repBtn.setMinHeight(dp(48));panel.addView(repBtn,new LinearLayout.LayoutParams(-1,-2));
+        Button repBtn=primaryButton("Responder");LinearLayout.LayoutParams actGap=new LinearLayout.LayoutParams(-1,-2);actGap.topMargin=dp(12);panel.addView(repBtn,actGap);
         repBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();setReplyFromMessage(m,uid);if(input!=null)input.requestFocus();});
         if(ChatPresentation.canReplyPrivately(target,own,false)){
-            Button privBtn=button("Responder no privado");privBtn.setMinHeight(dp(48));panel.addView(privBtn,new LinearLayout.LayoutParams(-1,-2));
+            Button privBtn=button("Responder no privado");LinearLayout.LayoutParams lpAct=new LinearLayout.LayoutParams(-1,-2);lpAct.topMargin=dp(8);panel.addView(privBtn,lpAct);
             privBtn.setOnClickListener(v->{
                 if(holder[0]!=null)holder[0].dismiss();
                 long senderId=m.optLong("sender",0);String senderName=m.optString("sender_name","Conversa");
@@ -1946,19 +2009,19 @@ public class MainActivity extends Activity {
         }
         boolean unavail=m.optBoolean("e2ee_unavailable",false);
         if(!unavail&&ChatPresentation.canEditMessage(own,false,m.optString("media_kind",""),m.optLong("created",0),System.currentTimeMillis()/1000L)){
-            Button editBtn=button("Editar");editBtn.setMinHeight(dp(48));panel.addView(editBtn,new LinearLayout.LayoutParams(-1,-2));
+            Button editBtn=button("Editar");LinearLayout.LayoutParams lpAct=new LinearLayout.LayoutParams(-1,-2);lpAct.topMargin=dp(8);panel.addView(editBtn,lpAct);
             editBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();showEditMessageDialog(m);});
         }
         if(!unavail){
-            Button fwdBtn=button("Encaminhar");fwdBtn.setMinHeight(dp(48));panel.addView(fwdBtn,new LinearLayout.LayoutParams(-1,-2));
+            Button fwdBtn=button("Encaminhar");LinearLayout.LayoutParams lpAct=new LinearLayout.LayoutParams(-1,-2);lpAct.topMargin=dp(8);panel.addView(fwdBtn,lpAct);
             fwdBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();showForwardDialog(m);});
         }
         boolean isPinned=currentPinned!=null&&currentPinned.optLong("id",0)==mid;
-        Button pinBtn=button(isPinned?"Desafixar aviso":"Fixar no topo");pinBtn.setMinHeight(dp(48));panel.addView(pinBtn,new LinearLayout.LayoutParams(-1,-2));
+        Button pinBtn=button(isPinned?"Desafixar aviso":"Fixar no topo");LinearLayout.LayoutParams lpPin=new LinearLayout.LayoutParams(-1,-2);lpPin.topMargin=dp(8);panel.addView(pinBtn,lpPin);
         pinBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();if(isPinned)confirmUnpinMessage();else pinMessage(mid);});
         String copyable=unavail?"":ChatPresentation.copyableText(false,m.optString("media_kind",""),m.optString("body",""));
         if(!copyable.isEmpty()){
-            Button copyBtn=button("Copiar");copyBtn.setMinHeight(dp(48));panel.addView(copyBtn,new LinearLayout.LayoutParams(-1,-2));
+            Button copyBtn=button("Copiar");LinearLayout.LayoutParams lpCopy=new LinearLayout.LayoutParams(-1,-2);lpCopy.topMargin=dp(8);panel.addView(copyBtn,lpCopy);
             copyBtn.setOnClickListener(v->{
                 if(holder[0]!=null)holder[0].dismiss();
                 ClipboardManager cm=getSystemService(ClipboardManager.class);
@@ -1966,7 +2029,7 @@ public class MainActivity extends Activity {
             });
         }
         if(own){
-            Button delBtn=button("Apagar");delBtn.setMinHeight(dp(48));delBtn.setTextColor(0xffffb4ab);panel.addView(delBtn,new LinearLayout.LayoutParams(-1,-2));
+            Button delBtn=button("Apagar");delBtn.setTextColor(0xffffb4ab);LinearLayout.LayoutParams lpDel=new LinearLayout.LayoutParams(-1,-2);lpDel.topMargin=dp(8);panel.addView(delBtn,lpDel);
             delBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();confirmDeleteMessage(mid);});
         }
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Ações da mensagem").setView(panel).setNegativeButton("Fechar",null).create();
@@ -2027,48 +2090,50 @@ public class MainActivity extends Activity {
     void render(JSONArray a,long dest,JSONArray pending,boolean connected){String raw=a.toString()+pending.toString()+connected+hasMoreOlder+loadingOlder;status.setText(targetName+(connected?"":" • sem conexão"));if(raw.equals(lastJson)&&loadedTarget==dest&&!jumpToAnchor&&!preservePrependScroll&&!forceScrollToBottom)return;if(userSeekingAudio){deferredAudioRender=true;return;}boolean keepPrepend=preservePrependScroll;int oldH=prependOldHeight,oldPrependY=prependOldY;preservePrependScroll=false;boolean atBottom=forceScrollToBottom||(!keepPrepend&&historyAnchor==0&&(loadedTarget!=dest||isNearBottom()));forceScrollToBottom=false;int oldY=scroll.getScrollY();lastJson=raw;loadedTarget=dest;audioRowViews.clear();rowViewsByMid.clear();bubbleViewsByMid.clear();messages.removeAllViews();long uid=Api.prefs(this).getLong("uid",0);java.util.Set<String> confirmed=new java.util.HashSet<>();String lastDay="";View selected=null;
         if(hasMoreOlder&&historyAnchor==0&&a.length()>0&&a.length()<ChatPresentation.MAX_HISTORY_MESSAGES){
             Button loadOlder=button(loadingOlder?"Carregando…":"Carregar mensagens anteriores");
-            loadOlder.setEnabled(!loadingOlder);loadOlder.setMinHeight(dp(44));loadOlder.setTextColor(ACCENT);loadOlder.setBackground(rounded(0xff243840,20));
-            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);lp.gravity=Gravity.CENTER_HORIZONTAL;lp.setMargins(0,dp(4),0,dp(8));
+            loadOlder.setEnabled(!loadingOlder);loadOlder.setMinHeight(dp(42));loadOlder.setMinimumHeight(dp(42));loadOlder.setTextSize(13);loadOlder.setTextColor(ACCENT);loadOlder.setBackground(rippleStroke(SURFACE,BORDER,20));
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,-2);lp.gravity=Gravity.CENTER_HORIZONTAL;lp.setMargins(0,dp(4),0,dp(10));
             messages.addView(loadOlder,lp);
             loadOlder.setOnClickListener(v->loadOlderMessages());
         }
+        int maxTextW=bubbleMaxWidth()-dp(28);
         for(int i=0;i<a.length();i++){JSONObject m=a.optJSONObject(i);if(m==null)continue;boolean own=m.optLong("sender")==uid;long mid=m.optLong("id");boolean deleted=m.optBoolean("deleted",false);if(own)confirmed.add(m.optString("client_id"));
-            String day=new SimpleDateFormat("dd/MM/yyyy",Locale.getDefault()).format(new Date(m.optLong("created")*1000));if(!day.equals(lastDay)){TextView date=text(day,12);date.setGravity(Gravity.CENTER);date.setTextColor(MUTED);date.setPadding(0,dp(8),0,dp(8));messages.addView(date);lastDay=day;}
-            LinearLayout bubble=vertical();bubble.setPadding(dp(12),dp(8),dp(12),dp(8));android.graphics.drawable.GradientDrawable bg=new android.graphics.drawable.GradientDrawable();bg.setColor(own?0xff16483e:SURFACE);bg.setCornerRadius(dp(12));bubble.setBackground(bg);
+            String day=new SimpleDateFormat("dd/MM/yyyy",Locale.getDefault()).format(new Date(m.optLong("created")*1000));if(!day.equals(lastDay)){TextView date=text(day,12);date.setGravity(Gravity.CENTER);date.setTextColor(MUTED);date.setTypeface(null,Typeface.BOLD);date.setBackground(rounded(0xff1c2a38,16));date.setPadding(dp(14),dp(5),dp(14),dp(5));LinearLayout.LayoutParams dlp=new LinearLayout.LayoutParams(-2,-2);dlp.gravity=Gravity.CENTER_HORIZONTAL;dlp.setMargins(0,dp(10),0,dp(10));messages.addView(date,dlp);lastDay=day;}
+            LinearLayout bubble=vertical();bubble.setPadding(dp(14),dp(10),dp(14),dp(10));GradientDrawable bg=roundedCorners(own?BUBBLE_OUT:BUBBLE_IN,20,20,own?6:20,own?20:6);bubble.setBackground(bg);
             if(mid==flashHighlightMid)bg.setStroke(dp(2),0xffffd54f);
             else if(mid==historyAnchor)bg.setStroke(dp(2),ACCENT);
             View rowView;
             if(deleted){
-                LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.gravity=own?Gravity.END:Gravity.START;p.setMargins(dp(4),dp(4),dp(4),dp(4));messages.addView(bubble,p);
+                LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.gravity=own?Gravity.END:Gravity.START;p.setMargins(dp(4),dp(4),dp(4),dp(6));messages.addView(bubble,p);
                 rowView=bubble;
             }else{
                 SwipeReplyRow swipeRow=new SwipeReplyRow(this,bubble,own,()->{setReplyFromMessage(m,uid);if(input!=null)input.requestFocus();});
-                messages.addView(swipeRow,new LinearLayout.LayoutParams(-1,-2));
+                LinearLayout.LayoutParams srLp=new LinearLayout.LayoutParams(-1,-2);srLp.bottomMargin=dp(3);
+                messages.addView(swipeRow,srLp);
                 rowView=swipeRow;
             }
             if(mid==historyAnchor)selected=rowView;
             rowViewsByMid.put(mid,rowView);
             bubbleViewsByMid.put(mid,bubble);
-            TextView label=text((own?"Você":m.optString("sender_name"))+(!deleted&&m.optInt("important")!=0?" • Importante":""),12);label.setTypeface(null,Typeface.BOLD);bubble.addView(label);
+            TextView label=text((own?"Você":m.optString("sender_name"))+(!deleted&&m.optInt("important")!=0?" • Importante":""),12);label.setTypeface(null,Typeface.BOLD);label.setTextColor(own?0xffb8f2e3:ACCENT);label.setPadding(0,0,0,dp(2));bubble.addView(label);
             if(!deleted&&m.optBoolean("forwarded",false)){
-                TextView fwdTag=text("↪ Encaminhada",11);fwdTag.setTextColor(MUTED);fwdTag.setTypeface(null,Typeface.ITALIC);bubble.addView(fwdTag);
+                TextView fwdTag=text("↪ Encaminhada",11);fwdTag.setTextColor(MUTED);fwdTag.setTypeface(null,Typeface.ITALIC);fwdTag.setPadding(0,0,0,dp(2));bubble.addView(fwdTag);
             }
             if(!m.isNull("reply_preview")&&m.has("reply_preview")){
-                LinearLayout quoteBox=new LinearLayout(this);quoteBox.setOrientation(LinearLayout.HORIZONTAL);quoteBox.setBackground(rounded(0xff25433f,6));quoteBox.setPadding(dp(8),dp(6),dp(8),dp(6));
-                View qStripe=new View(this);qStripe.setBackgroundColor(ACCENT);
+                LinearLayout quoteBox=new LinearLayout(this);quoteBox.setOrientation(LinearLayout.HORIZONTAL);quoteBox.setBackground(rounded(own?0xff144a41:0xff223344,12));quoteBox.setPadding(dp(10),dp(8),dp(10),dp(8));
+                View qStripe=new View(this);qStripe.setBackground(rounded(ACCENT,2));
                 LinearLayout.LayoutParams qslp=new LinearLayout.LayoutParams(dp(3),-1);qslp.rightMargin=dp(8);quoteBox.addView(qStripe,qslp);
                 LinearLayout qContent=vertical();
                 boolean fromGroup=m.optBoolean("reply_from_group",false);
                 String replySenderName=m.isNull("reply_sender_name")?"":m.optString("reply_sender_name","");
                 if(!replySenderName.isEmpty()){
                     boolean replyOwn=!m.isNull("reply_sender")&&m.optLong("reply_sender")==uid;
-                    TextView qAuthor=text(ChatPresentation.quoteAuthorLabel(replyOwn,replySenderName,fromGroup),12);qAuthor.setTypeface(null,Typeface.BOLD);qAuthor.setTextColor(ACCENT);qAuthor.setSingleLine(true);qAuthor.setEllipsize(android.text.TextUtils.TruncateAt.END);qAuthor.setMaxWidth(dp(248));
+                    TextView qAuthor=text(ChatPresentation.quoteAuthorLabel(replyOwn,replySenderName,fromGroup),12);qAuthor.setTypeface(null,Typeface.BOLD);qAuthor.setTextColor(ACCENT);qAuthor.setSingleLine(true);qAuthor.setEllipsize(android.text.TextUtils.TruncateAt.END);qAuthor.setMaxWidth(maxTextW-dp(24));
                     qContent.addView(qAuthor);
                 }
-                TextView qText=text(m.optString("reply_preview"),12);qText.setTextColor(MUTED);qText.setMaxWidth(dp(248));qText.setMaxLines(2);qText.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                TextView qText=text(m.optString("reply_preview"),12);qText.setTextColor(MUTED);qText.setMaxWidth(maxTextW-dp(24));qText.setMaxLines(2);qText.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 qContent.addView(qText);
                 quoteBox.addView(qContent,new LinearLayout.LayoutParams(-2,-2));
-                LinearLayout.LayoutParams qblp=new LinearLayout.LayoutParams(-2,-2);qblp.topMargin=dp(4);qblp.bottomMargin=dp(4);
+                LinearLayout.LayoutParams qblp=new LinearLayout.LayoutParams(-2,-2);qblp.topMargin=dp(4);qblp.bottomMargin=dp(6);
                 bubble.addView(quoteBox,qblp);
                 long replyId=m.optLong("reply",0);
                 if(replyId>0){quoteBox.setContentDescription("Ir para mensagem citada");quoteBox.setOnClickListener(v->{if(fromGroup)openGroupAnchor(replyId);else jumpToMessage(replyId);});}
@@ -2081,26 +2146,25 @@ public class MainActivity extends Activity {
                 TextView stamp=text(time,11);stamp.setGravity(Gravity.END);stamp.setTextColor(MUTED);bubble.addView(stamp);
                 continue;
             }
-            if(m.optInt("important")!=0){TextView flag=text("! Resposta solicitada",11);flag.setTextColor(0xffffcc80);bubble.addView(flag);}
+            if(m.optInt("important")!=0){TextView flag=text("! Resposta solicitada",11);flag.setTypeface(null,Typeface.BOLD);flag.setTextColor(0xffffcc80);flag.setPadding(0,dp(2),0,dp(4));bubble.addView(flag);}
             String kind=m.optString("media_kind","");
             if(kind.equals("image"))imageBubble(bubble,mid,m.optString("body",""));
             else if(kind.equals("audio"))audioBubble(bubble,mid);
-            else{TextView body=text(m.optString("body"),16);body.setMaxWidth(dp(280));highlightSearch(body,m.optString("body"));bubble.addView(body);}
+            else{TextView body=text(m.optString("body"),16);body.setMaxWidth(maxTextW);body.setLineSpacing(0,1.18f);highlightSearch(body,m.optString("body"));bubble.addView(body);}
             JSONArray reactions=m.optJSONArray("reactions");
             if(reactions!=null&&reactions.length()>0){
                 HorizontalScrollView rxScroll=new HorizontalScrollView(this);rxScroll.setHorizontalScrollBarEnabled(false);
-                LinearLayout rxRow=new LinearLayout(this);rxRow.setGravity(Gravity.CENTER_VERTICAL);rxRow.setPadding(0,dp(6),0,dp(2));
+                LinearLayout rxRow=new LinearLayout(this);rxRow.setGravity(Gravity.CENTER_VERTICAL);rxRow.setPadding(0,dp(8),0,dp(2));
                 rxScroll.addView(rxRow);
                 for(int rIdx=0;rIdx<reactions.length();rIdx++){
                     JSONObject rx=reactions.optJSONObject(rIdx);if(rx==null)continue;
                     String emoji=rx.optString("emoji","");int count=rx.optInt("count",0);boolean mine=rx.optBoolean("mine",false);
                     if(emoji.isEmpty()||count<=0)continue;
                     Button chip=button(emoji+" "+count);chip.setTextSize(13);chip.setTextColor(mine?Color.WHITE:INK);
-                    chip.setMinWidth(dp(44));chip.setMinimumWidth(dp(44));chip.setMinHeight(dp(44));chip.setMinimumHeight(dp(44));
-                    chip.setPadding(dp(10),0,dp(10),0);
-                    GradientDrawable chipBg=rounded(mine?0xff184a40:0xff1a2b31,18);
-                    chipBg.setStroke(dp(1),mine?ACCENT:0xff324a52);chip.setBackground(chipBg);
-                    LinearLayout.LayoutParams clp=new LinearLayout.LayoutParams(-2,dp(44));
+                    chip.setMinWidth(dp(44));chip.setMinimumWidth(dp(44));chip.setMinHeight(dp(36));chip.setMinimumHeight(dp(36));
+                    chip.setPadding(dp(12),0,dp(12),0);
+                    chip.setBackground(rippleStroke(mine?0xff165347:SURFACE_ALT,mine?ACCENT:BORDER,16));
+                    LinearLayout.LayoutParams clp=new LinearLayout.LayoutParams(-2,dp(36));
                     if(rIdx>0)clp.leftMargin=dp(6);
                     rxRow.addView(chip,clp);
                     chip.setOnClickListener(v->toggleReaction(mid,emoji));
@@ -2111,18 +2175,18 @@ public class MainActivity extends Activity {
             int recipients=m.optInt("recipients"),answered=m.optInt("replied");
             String receipt=own?(m.optInt("important")!=0&&recipients>0?" · "+answered+"/"+recipients+" respostas":answered>0?" · Respondida":m.optInt("seen")>=recipients&&m.optInt("seen")>0?" ✓✓":m.optInt("delivered")>=recipients&&m.optInt("delivered")>0?" ✓✓":" ✓"):"";
             boolean edited=!m.isNull("edited_at")&&m.optLong("edited_at",0)>0;
-            TextView stamp=text(ChatPresentation.formatTimestampMeta(time,edited,m.optBoolean("e2ee_active",false),receipt),11);stamp.setGravity(Gravity.END);stamp.setTextColor(own&&m.optInt("seen")>0?0xff74c9ff:MUTED);bubble.addView(stamp);
+            TextView stamp=text(ChatPresentation.formatTimestampMeta(time,edited,m.optBoolean("e2ee_active",false),receipt),11);stamp.setGravity(Gravity.END);stamp.setPadding(0,dp(4),0,0);stamp.setTextColor(own&&m.optInt("seen")>0?0xff74c9ff:MUTED);bubble.addView(stamp);
             bubble.setOnLongClickListener(v->{showMessageActions(m);return true;});
             if(!own){
-                if(m.optInt("important")!=0&&m.has("my_replied")&&m.optLong("my_replied")==0){Button answer=button("Responder");bubble.addView(answer);answer.setOnClickListener(v->{setReplyFromMessage(m,uid);if(input!=null)input.requestFocus();});}
-                else if(m.optInt("important")!=0&&m.optLong("my_replied")>0){TextView resolved=text("✓ Respondida",11);resolved.setTextColor(ACCENT);bubble.addView(resolved);}
+                if(m.optInt("important")!=0&&m.has("my_replied")&&m.optLong("my_replied")==0){Button answer=primaryButton("Responder");answer.setMinHeight(dp(42));answer.setMinimumHeight(dp(42));answer.setTextSize(13.5f);LinearLayout.LayoutParams alp=new LinearLayout.LayoutParams(-2,-2);alp.topMargin=dp(8);bubble.addView(answer,alp);answer.setOnClickListener(v->{setReplyFromMessage(m,uid);if(input!=null)input.requestFocus();});}
+                else if(m.optInt("important")!=0&&m.optLong("my_replied")>0){TextView resolved=text("✓ Respondida",11);resolved.setTextColor(ACCENT);resolved.setPadding(0,dp(4),0,0);bubble.addView(resolved);}
             }
         }
         for(int i=0;i<pending.length();i++){JSONObject item=pending.optJSONObject(i);if(item==null||confirmed.contains(item.optString("client_id")))continue;
-            LinearLayout bubble=vertical();bubble.setPadding(dp(12),dp(8),dp(12),dp(8));bubble.setBackground(rounded(0xff16483e,12));LinearLayout.LayoutParams qp=new LinearLayout.LayoutParams(-2,-2);qp.gravity=Gravity.END;qp.setMargins(dp(4),dp(4),dp(4),dp(4));messages.addView(bubble,qp);
-            TextView body=text(item.optString("body"),16);body.setMaxWidth(dp(280));bubble.addView(body);
-            TextView state=text(item.optBoolean("failed")?item.optString("error"):"◷ Aguardando envio",12);state.setTextColor(0xffffcc80);bubble.addView(state);
-            Button discard=button("Descartar");bubble.addView(discard);discard.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Descartar mensagem pendente?").setMessage("Se o servidor já recebeu a mensagem, descartá-la da fila não apaga a mensagem enviada.").setNegativeButton("Cancelar",null).setPositiveButton("Descartar",(d,w)->{try{Outbox.discard(this,uid,item.optString("client_id"));load();}catch(Exception e){error(e);}}).show());
+            LinearLayout bubble=vertical();bubble.setPadding(dp(14),dp(10),dp(14),dp(10));bubble.setBackground(roundedCorners(BUBBLE_OUT,20,20,6,20));LinearLayout.LayoutParams qp=new LinearLayout.LayoutParams(-2,-2);qp.gravity=Gravity.END;qp.setMargins(dp(4),dp(4),dp(4),dp(6));messages.addView(bubble,qp);
+            TextView body=text(item.optString("body"),16);body.setMaxWidth(maxTextW);body.setLineSpacing(0,1.18f);bubble.addView(body);
+            TextView state=text(item.optBoolean("failed")?item.optString("error"):"◷ Aguardando envio",12);state.setTextColor(0xffffcc80);state.setPadding(0,dp(4),0,0);bubble.addView(state);
+            Button discard=button("Descartar");discard.setMinHeight(dp(40));discard.setMinimumHeight(dp(40));discard.setTextSize(13);LinearLayout.LayoutParams dclp=new LinearLayout.LayoutParams(-2,-2);dclp.topMargin=dp(6);bubble.addView(discard,dclp);discard.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Descartar mensagem pendente?").setMessage("Se o servidor já recebeu a mensagem, descartá-la da fila não apaga a mensagem enviada.").setNegativeButton("Cancelar",null).setPositiveButton("Descartar",(d,w)->{try{Outbox.discard(this,uid,item.optString("client_id"));load();}catch(Exception e){error(e);}}).show());
         }
         if(a.length()==0&&pending.length()==0)messages.addView(text(connected?"Nenhuma mensagem ainda.":"Sem conexão. As mensagens enviadas ficarão na fila.",15));
         ScrollView current=scroll;LinearLayout rows=messages;long anchor=historyAnchor;View focus=jumpToAnchor?selected:null;

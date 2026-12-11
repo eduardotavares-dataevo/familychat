@@ -2,6 +2,19 @@
 
 Este histórico resume as melhorias e correções de cada versão publicada. Os detalhes técnicos de testes e implantação estão em [docs/OPERACAO.md](docs/OPERACAO.md).
 
+## [1.9.0] - 2026-12-11
+
+- **Novidades (Redesign Visual Android estilo Telegram Dark):**
+  - **Interface redesenhada com cantos bem arredondados e mais respiro:** eliminados os botões e campos quadrados padrão do Android em toda a aplicação (`MainActivity.java`), adotando paleta escura inspirada no Telegram Night (`#0E1621`, `#0A111A`, `#17212B`, `#1E2C3A`, `#1B5E52`, `#182533`, `#36C9A4`) com botões em pílula/arredondados com ripple suave (`18–26dp`), campos de entrada com borda sutil (`18–20dp`) e diálogos com cantos de `24dp` (`showTracked`).
+  - **Lista de conversas e telas de acesso mais limpas:** tela de login/cadastro/recuperação em card central arredondado (`26dp`), lista de conversas em cards respiráveis (`18dp`) com avatares circulares maiores (`54dp`) e badge de não lidas em pílula.
+  - **Conversa e compositor flutuante estilo Telegram:** bolhas assimétricas bem arredondadas (`20dp` com cauda suave de `6dp`), separadores de data em pílula flutuante (`16dp`), citações internas (`12dp`), fotos com recorte arredondado (`16dp`), player de áudio com botão circular (`42dp`) e velocidade em pílula, reações arredondadas (`16dp`), chip em pílula para **Solicitar resposta** e compositor flutuante (`26dp`) com botões circulares de `48dp`.
+  - **Configurações, telas de gestão e cartão central unificados:** **Configurações**, **Gerenciar família**, **Pedidos de resposta** e menus de ações agrupados em cards arredondados (`20dp`), e cartão central de alerta (`MessageService.java`) alinhado à nova paleta Telegram Dark (`26dp` com botões `18–20dp`).
+- **Segurança, compatibilidade e melhorias:**
+  - Mantidos integralmente o protocolo E2EE (`e2ee1`), o cofre Nível 2 em repouso, `FLAG_SECURE`, zero dependências externas em `app/build.gradle`, zero novas permissões em `AndroidManifest.xml` e compatibilidade com Android 8+ (`minSdk 26`).
+  - Incorporados reforços de auditoria de segurança (`server/test_security_audit.py`) e atualização do cache do Service Worker para `familychat-shell-190`.
+- **Validação:** 53 testes Python (incluindo suíte de auditoria de segurança), 12 testes Node/PWA/SW/CSP e interoperabilidade `Java <-> WebCrypto`, testes Java puros (`E2eeCryptoTest`, `ReminderPolicyTest`, `SyncPolicyTest`, `ChatPresentationTest`), compilação e lint de release Android (`0` erros e `0` warnings `NewApi`); APK assinado com o certificado original (`820880` bytes), backup pré-publicação verificado, contêiner saudável com `plaintext: 0` no cofre, backup local `.sqlite3.age` e cópia externa `offsite-backup.sh` validados, e `/health`, `/v1/version`, `sw.js` e APK conferidos byte a byte via HTTPS.
+- **Limitações e pendências:** validação visual do novo layout Telegram Dark no aparelho Android físico (basta instalar o APK `1.9.0` por cima da `1.8.0`).
+
 ## [1.8.0] - 2026-12-11
 
 - **Novidades (Nível 3 de Segurança — Criptografia Ponta a Ponta / E2EE):**

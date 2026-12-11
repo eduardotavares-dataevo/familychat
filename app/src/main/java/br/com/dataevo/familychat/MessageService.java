@@ -136,39 +136,40 @@ public class MessageService extends Service {
     }
     int dp(int n){return (int)(getResources().getDisplayMetrics().density*n+.5f);}
     GradientDrawable shape(int color,int radius){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(radius));return d;}
+    GradientDrawable shapeStroke(int color,int strokeColor,int radius){GradientDrawable d=shape(color,radius);d.setStroke(dp(1),strokeColor);return d;}
     TextView overlayText(String value,int size,int color,boolean bold){TextView t=new TextView(this);t.setText(value);t.setTextSize(size);t.setTextColor(color);if(bold)t.setTypeface(null,Typeface.BOLD);return t;}
     Button overlayButton(String label,boolean primary){
         Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextSize(14);b.setTypeface(null,Typeface.BOLD);
-        b.setTextColor(Color.WHITE);b.setMinWidth(0);b.setMinimumWidth(0);b.setMinHeight(0);b.setMinimumHeight(0);b.setPadding(dp(8),dp(6),dp(8),dp(6));
-        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x40ffffff),shape(primary?0xff087b66:0xff293a40,14),null));
+        b.setTextColor(Color.WHITE);b.setMinWidth(0);b.setMinimumWidth(0);b.setMinHeight(0);b.setMinimumHeight(0);b.setPadding(dp(10),dp(8),dp(10),dp(8));
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(0x38ffffff),primary?shape(0xff2ea68f,20):shapeStroke(0xff1e2c3a,0xff243447,18),null));
         b.setStateListAnimator(null);b.setGravity(Gravity.CENTER);return b;
     }
     void showOverlay(JSONObject e){removeOverlay();try{
         wm=getSystemService(WindowManager.class);
         int width=Math.min(dp(400),getResources().getDisplayMetrics().widthPixels-dp(36));
-        LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(18),dp(18),dp(18),dp(16));box.setBackground(shape(0xff17272d,24));box.setElevation(dp(16));
+        LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);box.setPadding(dp(20),dp(20),dp(20),dp(18));box.setBackground(shapeStroke(0xff17212b,0xff243447,26));box.setElevation(dp(16));
         LinearLayout header=new LinearLayout(this);header.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.familychat_brand);logo.setScaleType(ImageView.ScaleType.FIT_CENTER);logo.setBackground(shape(0xfff9f7f8,18));logo.setClipToOutline(true);logo.setContentDescription("FamilyChat");
+        ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.familychat_brand);logo.setScaleType(ImageView.ScaleType.FIT_CENTER);logo.setBackground(shape(0xfff9f7f8,20));logo.setClipToOutline(true);logo.setContentDescription("FamilyChat");
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(54),dp(54));lp.rightMargin=dp(12);header.addView(logo,lp);
         LinearLayout titles=new LinearLayout(this);titles.setOrientation(LinearLayout.VERTICAL);
         TextView label=overlayText("SOLICITAÇÃO DE RESPOSTA",11,0xff36c9a4,true);label.setLetterSpacing(.04f);titles.addView(label);
-        TextView title=overlayText("Mensagem importante de "+e.optString("sender_name","FamilyChat"),18,0xffedf3f5,true);title.setMaxLines(3);title.setEllipsize(TextUtils.TruncateAt.END);titles.addView(title);
+        TextView title=overlayText("Mensagem importante de "+e.optString("sender_name","FamilyChat"),18,0xfff1f5f8,true);title.setMaxLines(3);title.setEllipsize(TextUtils.TruncateAt.END);titles.addView(title);
         header.addView(titles,new LinearLayout.LayoutParams(0,-2,1));
         long mid=e.optLong("id");
         boolean canRepeat=repeatEnabled()&&shown(mid)+1<ReminderPolicy.MAX_SHOWS;
-        Button close=overlayButton("×",false);close.setContentDescription(canRepeat?"Adiar lembrete por um minuto":"Dispensar alerta");close.setTextSize(22);header.addView(close,new LinearLayout.LayoutParams(dp(48),dp(48)));close.setOnClickListener(v->snoozeRequest(mid));box.addView(header);
-        TextView body=overlayText(e.optString("body","Nova mensagem"),16,0xffedf3f5,false);body.setMaxLines(4);body.setEllipsize(TextUtils.TruncateAt.END);body.setBackground(shape(0xff202f35,12));body.setPadding(dp(12),dp(10),dp(12),dp(10));
+        Button close=overlayButton("×",false);close.setContentDescription(canRepeat?"Adiar lembrete por um minuto":"Dispensar alerta");close.setTextSize(22);header.addView(close,new LinearLayout.LayoutParams(dp(46),dp(46)));close.setOnClickListener(v->snoozeRequest(mid));box.addView(header);
+        TextView body=overlayText(e.optString("body","Nova mensagem"),16,0xfff1f5f8,false);body.setMaxLines(4);body.setEllipsize(TextUtils.TruncateAt.END);body.setBackground(shapeStroke(0xff1e2c3a,0xff243447,16));body.setPadding(dp(14),dp(12),dp(14),dp(12));
         LinearLayout.LayoutParams bodyParams=new LinearLayout.LayoutParams(-1,-2);bodyParams.topMargin=dp(14);bodyParams.bottomMargin=dp(14);box.addView(body,bodyParams);
         Button respond=overlayButton("Responder",true);box.addView(respond,new LinearLayout.LayoutParams(-1,dp(50)));
         if(getResources().getDisplayMetrics().heightPixels>=dp(580)&&getResources().getConfiguration().fontScale<=1.3f){
-            TextView quickTitle=overlayText("Respostas rápidas",12,0xff9eafb6,true);quickTitle.setPadding(0,dp(10),0,dp(4));box.addView(quickTitle);
+            TextView quickTitle=overlayText("Respostas rápidas",12,0xff8b9eb0,true);quickTitle.setPadding(0,dp(12),0,dp(6));box.addView(quickTitle);
             long uid=Api.prefs(this).getLong("uid",0),dest=e.optLong("target")==0?0:e.optLong("sender");
             for(int j=0;j<QuickReplies.OPTIONS.length;j+=2){LinearLayout row=new LinearLayout(this);
-                for(int k=j;k<j+2;k++){final int choice=k;Button quick=overlayButton(QuickReplies.OPTIONS[k],false);quick.setContentDescription("Enviar "+QuickReplies.OPTIONS[k]);LinearLayout.LayoutParams qp=new LinearLayout.LayoutParams(0,dp(48),1);qp.setMargins(dp(2),dp(2),dp(2),dp(2));row.addView(quick,qp);quick.setOnClickListener(v->sendQuick(uid,mid,dest,choice));}
+                for(int k=j;k<j+2;k++){final int choice=k;Button quick=overlayButton(QuickReplies.OPTIONS[k],false);quick.setContentDescription("Enviar "+QuickReplies.OPTIONS[k]);LinearLayout.LayoutParams qp=new LinearLayout.LayoutParams(0,dp(48),1);qp.setMargins(dp(3),dp(3),dp(3),dp(3));row.addView(quick,qp);quick.setOnClickListener(v->sendQuick(uid,mid,dest,choice));}
                 box.addView(row);
             }
         }
-        if(canRepeat){TextView hint=overlayText("Fechar adia o lembrete por 1 min.",12,0xff9eafb6,false);hint.setGravity(Gravity.CENTER);hint.setPadding(0,dp(8),0,0);box.addView(hint);}
+        if(canRepeat){TextView hint=overlayText("Fechar adia o lembrete por 1 min.",12,0xff8b9eb0,false);hint.setGravity(Gravity.CENTER);hint.setPadding(0,dp(8),0,0);box.addView(hint);}
         respond.setOnClickListener(v->{removeOverlay();try{open(e).send();}catch(Exception ignored){}});
         WindowManager.LayoutParams p=new WindowManager.LayoutParams(width,-2,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE|WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,PixelFormat.TRANSLUCENT);p.gravity=Gravity.CENTER;
         wm.addView(box,p);overlay=box;overlayMid=mid;overlayTarget=e.optLong("target")==0?0:e.optLong("sender");
