@@ -84,9 +84,12 @@ final class ChatPresentation {
         return "📌 Fixada · "+replyAuthorLabel(own,senderName);
     }
     static String formatTimestampMeta(String time,boolean edited,String receipt){
+        return formatTimestampMeta(time,edited,false,receipt);
+    }
+    static String formatTimestampMeta(String time,boolean edited,boolean e2ee,String receipt){
         String t=time==null?"":time;
         String r=receipt==null?"":receipt;
-        return t+(edited?" · editada":"")+r;
+        return t+(e2ee?" 🔒":"")+(edited?" · editada":"")+r;
     }
     static String normalizeReaction(String emoji){
         if(emoji==null)return "";

@@ -46,6 +46,7 @@ public class MessageService extends Service {
         final long ticket=++generation;final String session=Api.token(this);
         reminders.execute(()->{try{
             JSONArray pending=Api.callSession(this,"/v1/pending-replies",null,session).getJSONArray("pending");
+            E2eeStore.decryptArrayInPlace(this,pending);
             main.post(()->{if(ticket!=generation||!canAlert()||overlay!=null||!session.equals(Api.token(this)))return;
                 long now=System.currentTimeMillis(),wait=Long.MAX_VALUE;
                 for(int i=0;i<pending.length();i++){
@@ -91,7 +92,12 @@ public class MessageService extends Service {
         quickSending.add(mid);
         reminders.execute(()->{
             String feedback;boolean done=false;
-            try{Api.callSession(this,"/v1/send",Api.obj("target",dest,"body",QuickReplies.OPTIONS[index],"important",false,"client_id",QuickReplies.clientId(mid,index),"reply",mid,"quick_reply",true),session);done=true;feedback="Resposta enviada";}
+            try{
+                JSONObject base=Api.obj("target",dest,"body",QuickReplies.OPTIONS[index],"important",false,"client_id",QuickReplies.clientId(mid,index),"reply",mid,"quick_reply",true);
+                E2eeStore.PreparedPayload prep=E2eeStore.prepareSendPayload(this,session,uid,base);
+                Api.callSession(this,"/v1/send",prep.wirePayload,session);
+                done=true;feedback="Resposta enviada";
+            }
             catch(Exception ex){if(ex instanceof Api.Failure&&((Api.Failure)ex).status==409){done=true;feedback="Pedido já respondido";}else feedback="Não foi possível enviar a resposta. Tente novamente.";}
             final boolean resolved=done;final String message=feedback;
             main.post(()->{quickSending.remove(mid);if(!session.equals(Api.token(this)))return;

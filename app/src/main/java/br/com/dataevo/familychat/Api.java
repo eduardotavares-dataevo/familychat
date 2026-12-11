@@ -35,7 +35,7 @@ final class Api {
             return new String(cp.doFinal(Base64.decode(a[1],Base64.NO_WRAP)),StandardCharsets.UTF_8);
         }catch(Exception e){return "";}
     }
-    static synchronized void clear(Context c){LocalHistory.clear(c);prefs(c).edit().remove("session").remove("uid").remove("session_admin").remove("cursor").commit();c.getSystemService(android.app.NotificationManager.class).cancelAll();}
+    static synchronized void clear(Context c){LocalHistory.clear(c);E2eeStore.clearAll(c);prefs(c).edit().remove("session").remove("uid").remove("session_admin").remove("cursor").commit();c.getSystemService(android.app.NotificationManager.class).cancelAll();}
     static synchronized boolean clearIfCurrent(Context c,String session){if(session.isEmpty()||!session.equals(token(c)))return false;clear(c);return true;}
     static synchronized boolean saveCursor(Context c,String session,long cursor){if(session.isEmpty()||!session.equals(token(c)))return false;return prefs(c).edit().putLong("cursor",cursor).commit();}
     static synchronized void cacheRole(Context c,String session,boolean admin){if(!session.isEmpty()&&session.equals(token(c)))prefs(c).edit().putBoolean("session_admin",admin).apply();}
@@ -59,7 +59,7 @@ final class Api {
             if(body!=null){h.setRequestMethod("POST");h.setDoOutput(true);h.setRequestProperty("Content-Type","application/json");byte[] b=body.toString().getBytes(StandardCharsets.UTF_8);h.setFixedLengthStreamingMode(b.length);try(OutputStream o=h.getOutputStream()){o.write(b);}}
             int status=h.getResponseCode();InputStream in=status>=400?h.getErrorStream():h.getInputStream();
             ByteArrayOutputStream out=new ByteArrayOutputStream();
-            if(in!=null)try(InputStream s=in){byte[] b=new byte[8192];int n;while((n=s.read(b))!=-1){out.write(b,0,n);if(out.size()>2_000_000)throw new IOException("Resposta grande demais");}}
+            if(in!=null)try(InputStream s=in){byte[] b=new byte[8192];int n;while((n=s.read(b))!=-1){out.write(b,0,n);if(out.size()>2_500_000)throw new IOException("Resposta grande demais");}}
             JSONObject r;try{r=new JSONObject(out.toString("UTF-8"));}catch(Exception e){throw new Failure(status,"Servidor indisponível");}
             if(status!=200)throw new Failure(status,r.optString("error","Servidor indisponível"));return r;
         }finally{h.disconnect();}

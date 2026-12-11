@@ -552,6 +552,15 @@ public class MainActivity extends Activity {
         TextView sessionsHeading=text("Aparelhos conectados",15);sessionsHeading.setTypeface(null,Typeface.BOLD);sessionsHeading.setTextColor(ACCENT);sessionsCard.addView(sessionsHeading);
         LinearLayout sessionsList=vertical();sessionsCard.addView(sessionsList,new LinearLayout.LayoutParams(-1,-2));
         panel.addView(sessionsCard,sclp);
+        String myFp=E2eeStore.myDeviceFingerprint(this);
+        if(!myFp.isEmpty()){
+            LinearLayout fpCard=vertical();fpCard.setBackground(rounded(SURFACE,14));fpCard.setPadding(dp(14),dp(12),dp(14),dp(12));
+            TextView fpTitle=text("Código de segurança deste aparelho",15);fpTitle.setTypeface(null,Typeface.BOLD);fpTitle.setTextColor(ACCENT);fpCard.addView(fpTitle);
+            TextView fpCode=text(myFp,18);fpCode.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);fpCode.setPadding(0,dp(8),0,dp(4));fpCard.addView(fpCode);
+            TextView fpHint=text("Criptografia ponta a ponta (E2EE) ativa neste aparelho.",12);fpHint.setTextColor(MUTED);fpCard.addView(fpHint);
+            LinearLayout.LayoutParams fplp=new LinearLayout.LayoutParams(-1,-2);fplp.bottomMargin=dp(10);
+            panel.addView(fpCard,fplp);
+        }
         final Runnable[] reloadSessions=new Runnable[1];
         reloadSessions[0]=()->{
             sessionsList.removeAllViews();
@@ -572,7 +581,7 @@ public class MainActivity extends Activity {
                         for(int i=0;i<arr.length();i++){
                             JSONObject s=arr.optJSONObject(i);if(s==null)continue;
                             long sid=s.optLong("id",0);
-                            String lbl=s.optString("label","Aparelho");
+                            final String lbl=s.optString("label","Aparelho")+(s.optBoolean("has_e2ee",false)?" 🔐":"");
                             long lastSeen=s.optLong("last_seen",0);
                             boolean isCur=s.optBoolean("current",false);
                             LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(0,dp(8),0,dp(8));
@@ -631,7 +640,9 @@ public class MainActivity extends Activity {
         chatAvatarSlot=new FrameLayout(this);top.addView(chatAvatarSlot,new LinearLayout.LayoutParams(dp(42),dp(42)));
         refreshChatAvatar(avatarVersions.containsKey(target)?avatarVersions.get(target):0L);
         LinearLayout names=vertical();names.setPadding(dp(12),0,0,0);status=text("Família",19);status.setTextColor(Color.WHITE);status.setTypeface(null,Typeface.BOLD);status.setSingleLine(true);status.setEllipsize(android.text.TextUtils.TruncateAt.END);names.addView(status);
-        chatSubtitle=text("FamilyChat",12);chatSubtitle.setTextColor(0xffd1ebe4);chatSubtitle.setSingleLine(true);chatSubtitle.setEllipsize(android.text.TextUtils.TruncateAt.END);names.addView(chatSubtitle);top.addView(names,new LinearLayout.LayoutParams(0,-2,1));Button search=iconButton("⌕","Buscar mensagens",GREEN);top.addView(search,new LinearLayout.LayoutParams(dp(48),dp(48)));search.setOnClickListener(v->searchChat());root.addView(top);
+        chatSubtitle=text("FamilyChat",12);chatSubtitle.setTextColor(0xffd1ebe4);chatSubtitle.setSingleLine(true);chatSubtitle.setEllipsize(android.text.TextUtils.TruncateAt.END);names.addView(chatSubtitle);top.addView(names,new LinearLayout.LayoutParams(0,-2,1));
+        if(target>0){Button safety=iconButton("🔐","Código de segurança",GREEN);top.addView(safety,new LinearLayout.LayoutParams(dp(48),dp(48)));safety.setOnClickListener(v->showSafetyNumberDialog());}
+        Button search=iconButton("⌕","Buscar mensagens",GREEN);top.addView(search,new LinearLayout.LayoutParams(dp(48),dp(48)));search.setOnClickListener(v->searchChat());root.addView(top);
         people.setOnClickListener(v->people());names.setOnClickListener(v->people());
         createSearchBar();
         recentMessages=button("↓ Voltar às mensagens recentes");recentMessages.setVisibility(View.GONE);root.addView(recentMessages);recentMessages.setOnClickListener(v->closeSearch());
@@ -726,6 +737,8 @@ public class MainActivity extends Activity {
         final String session=Api.token(this);
         io.execute(()->{try{
             JSONObject data=Api.callSession(this,"/v1/reply-requests",null,session);
+            E2eeStore.decryptArrayInPlace(this,data.optJSONArray("received"));
+            E2eeStore.decryptArrayInPlace(this,data.optJSONArray("sent"));
             runOnUiThread(()->{if(logged&&listing&&session.equals(Api.token(this))&&!isFinishing())showRequests(data);});
         }catch(Exception ex){runOnUiThread(()->{if(session.equals(Api.token(this)))error(ex);});}});
     }
@@ -845,6 +858,7 @@ public class MainActivity extends Activity {
         LinearLayout current=conversationRows;String session=Api.token(this);
         io.execute(()->{try{
             JSONObject me=Api.callSession(this,"/v1/me",null,session);
+            E2eeStore.ensurePublished(this,session,me);
             boolean allowed=me.optBoolean("admin");
             boolean encRest=me.optBoolean("encryption_at_rest",false);
             String nameVal=me.optString("name","");
@@ -859,8 +873,10 @@ public class MainActivity extends Activity {
         if(!logged||!listing||listFetching)return;listFetching=true;String token=Api.token(this);long uid=Api.prefs(this).getLong("uid",0);LinearLayout current=conversationRows;
         io.execute(()->{try{
             JSONArray cached=LocalHistory.get(this,token,uid,-1);
+            if(cached!=null){for(int i=0;i<cached.length();i++){JSONObject item=cached.optJSONObject(i);if(item!=null)E2eeStore.decryptMessageInPlace(this,item.optJSONObject("last"));}}
             if(cached!=null)runOnUiThread(()->{if(logged&&listing&&current==conversationRows&&token.equals(Api.token(this))&&listJson.isEmpty())renderConversations(cached);});
             JSONArray list=Api.callSession(this,"/v1/conversations",null,token).getJSONArray("conversations");
+            for(int i=0;i<list.length();i++){JSONObject item=list.optJSONObject(i);if(item!=null)E2eeStore.decryptMessageInPlace(this,item.optJSONObject("last"));}
             LocalHistory.put(this,token,uid,-1,list);
             runOnUiThread(()->{listFetching=false;if(logged&&listing&&current==conversationRows&&token.equals(Api.token(this)))renderConversations(list);});
         }catch(Exception e){runOnUiThread(()->{listFetching=false;if(!logged||!listing||current!=conversationRows||!token.equals(Api.token(this)))return;if(e instanceof Api.Failure&&((Api.Failure)e).status==401){endLocalSession();}else if(listJson.isEmpty()){current.removeAllViews();TextView retry=text("Sem conexão • toque para tentar novamente",15);retry.setPadding(dp(16),dp(16),dp(16),dp(16));current.addView(retry);retry.setOnClickListener(v->loadConversations());}});}});
@@ -891,7 +907,54 @@ public class MainActivity extends Activity {
         if(serverEncryptedAtRest){
             TextView enc=text("Proteção no servidor: dados cifrados em repouso",13);enc.setGravity(Gravity.CENTER);enc.setTextColor(MUTED);enc.setPadding(0,dp(8),0,0);panel.addView(enc,new LinearLayout.LayoutParams(-1,-2));
         }
+        String myFp=E2eeStore.myDeviceFingerprint(this);
+        if(!myFp.isEmpty()){
+            TextView e2eeLbl=text("Criptografia ponta a ponta (E2EE): ativa",13);e2eeLbl.setGravity(Gravity.CENTER);e2eeLbl.setTextColor(ACCENT);e2eeLbl.setPadding(0,dp(8),0,0);panel.addView(e2eeLbl,new LinearLayout.LayoutParams(-1,-2));
+            TextView fpLbl=text("Código deste aparelho: "+myFp,13);fpLbl.setGravity(Gravity.CENTER);fpLbl.setTypeface(Typeface.MONOSPACE);fpLbl.setTextColor(MUTED);fpLbl.setPadding(0,dp(4),0,0);panel.addView(fpLbl,new LinearLayout.LayoutParams(-1,-2));
+        }
         showTracked(new AlertDialog.Builder(this).setTitle("Sobre").setView(panel).setPositiveButton("Fechar",null).create());
+    }
+    void showSafetyNumberDialog(){
+        if(!logged||listing||target<=0)return;
+        final long dest=target;final String peerName=targetName;final long uid=Api.prefs(this).getLong("uid",0);final String session=Api.token(this);
+        io.execute(()->{try{
+            JSONObject kd=Api.callSession(this,"/v1/keys?target="+dest,null,session);
+            JSONArray devs=kd.optJSONArray("devices");
+            JSONArray unenc=kd.optJSONArray("unencrypted_members");
+            java.util.ArrayList<String> myKids=new java.util.ArrayList<>(),peerKids=new java.util.ArrayList<>();
+            java.util.ArrayList<String> devLines=new java.util.ArrayList<>();
+            if(devs!=null){
+                for(int i=0;i<devs.length();i++){
+                    JSONObject d=devs.optJSONObject(i);if(d==null)continue;
+                    long duid=d.optLong("uid",0);String dkid=d.optString("kid","");String spki=d.optString("pub_spki","");String lbl=d.optString("label","Aparelho");
+                    if(duid==uid)myKids.add(dkid);else if(duid==dest)peerKids.add(dkid);
+                    try{
+                        String fp=E2eeCrypto.deviceFingerprint(duid,dkid,E2eeCrypto.fromB64Url(spki));
+                        devLines.add((duid==uid?"Você":peerName)+" · "+lbl+"\n"+fp);
+                    }catch(Exception ignored){}
+                }
+            }
+            String code="";
+            if((unenc==null||unenc.length()==0)&&!myKids.isEmpty()&&!peerKids.isEmpty()){
+                code=E2eeCrypto.safetyNumber(uid,myKids,dest,peerKids);
+            }
+            final String finalCode=code;
+            runOnUiThread(()->{
+                if(!logged||listing||target!=dest||!session.equals(Api.token(this))||isFinishing())return;
+                LinearLayout panel=vertical();panel.setPadding(dp(18),dp(10),dp(18),dp(8));
+                if(finalCode.isEmpty()){
+                    panel.addView(text("A criptografia ponta a ponta será ativada automaticamente assim que ambos estiverem na versão 1.8.0 ou superior.",14));
+                }else{
+                    TextView desc=text("Compare este código com "+peerName+" para confirmar a criptografia ponta a ponta:",13);desc.setTextColor(MUTED);panel.addView(desc);
+                    TextView codeView=text(finalCode,20);codeView.setTypeface(Typeface.MONOSPACE,Typeface.BOLD);codeView.setGravity(Gravity.CENTER);codeView.setBackground(rounded(SURFACE,12));codeView.setPadding(dp(12),dp(12),dp(12),dp(12));
+                    LinearLayout.LayoutParams clp=new LinearLayout.LayoutParams(-1,-2);clp.topMargin=dp(10);clp.bottomMargin=dp(10);panel.addView(codeView,clp);
+                    for(String line:devLines){
+                        TextView dv=text(line,12);dv.setTypeface(Typeface.MONOSPACE);dv.setTextColor(MUTED);dv.setPadding(0,dp(4),0,dp(4));panel.addView(dv);
+                    }
+                }
+                showTracked(new AlertDialog.Builder(this).setTitle("Código de segurança").setView(panel).setPositiveButton("Fechar",null).create());
+            });
+        }catch(Exception e){runOnUiThread(()->{if(session.equals(Api.token(this)))error(e);});}});
     }
     void checkUpdate(){
         io.execute(()->{try{
@@ -947,7 +1010,17 @@ public class MainActivity extends Activity {
                 JSONArray hits=Api.callSession(this,"/v1/search",Api.obj("target",dest,"query",q),session).getJSONArray("messages");
                 runOnUiThread(()->{
                     if(!validSearch(generation,dest,session,current))return;
-                    searchTerm=q;for(int i=0;i<hits.length();i++){JSONObject hit=hits.optJSONObject(i);if(hit!=null&&hit.optLong("id")>0)searchHits.add(hit.optLong("id"));}
+                    searchTerm=q;
+                    java.util.TreeSet<Long> merged=new java.util.TreeSet<>();
+                    for(int i=0;i<hits.length();i++){JSONObject hit=hits.optJSONObject(i);if(hit!=null&&hit.optLong("id")>0)merged.add(hit.optLong("id"));}
+                    String qLow=q.toLowerCase(Locale.ROOT);
+                    for(int i=0;i<historySnapshot.length();i++){
+                        JSONObject row=historySnapshot.optJSONObject(i);
+                        if(row!=null&&!row.optBoolean("deleted",false)&&row.optBoolean("e2ee_active",false)&&!row.optBoolean("e2ee_unavailable",false)){
+                            if(row.optString("body","").toLowerCase(Locale.ROOT).contains(qLow)&&row.optLong("id")>0)merged.add(row.optLong("id"));
+                        }
+                    }
+                    searchHits.addAll(merged);
                     if(searchHits.isEmpty()){updateSearchControls("0");return;}
                     searchIndex=searchHits.size()-1;showSearchHit();
                 });
@@ -1267,7 +1340,9 @@ public class MainActivity extends Activity {
     }
     void enableComposer(){busy=false;if(attachButton!=null){attachButton.setEnabled(true);micButton.setEnabled(true);sendButton.setEnabled(true);}}
     byte[] fetchMedia(long id,String session) throws Exception{
-        return Base64.decode(Api.callSession(this,"/v1/media",Api.obj("id",id),session).getString("data"),Base64.DEFAULT);
+        JSONObject res=Api.callSession(this,"/v1/media",Api.obj("id",id),session);
+        byte[] raw=Base64.decode(res.getString("data"),Base64.DEFAULT);
+        return E2eeStore.decryptMediaResponse(this,res,raw);
     }
     void imageBubble(LinearLayout bubble,long id,String body){
         String key=Api.prefs(this).getLong("uid",0)+":"+id;Bitmap cached=imageCache.get(key);
@@ -1570,6 +1645,7 @@ public class MainActivity extends Activity {
             try{
                 JSONObject res=Api.callSession(this,"/v1/history",Api.obj("target",dest,"before",oldestId),session);
                 JSONArray older=res.getJSONArray("messages");
+                E2eeStore.decryptArrayInPlace(this,older);
                 boolean more=res.optBoolean("has_more",false);
                 runOnUiThread(()->{
                     loadingOlder=false;
@@ -1685,11 +1761,23 @@ public class MainActivity extends Activity {
             if(!isImage&&textVal.isEmpty()){edit.setError("A mensagem não pode ficar vazia");return;}
             v.setEnabled(false);
             io.execute(()->{try{
-                JSONObject res=Api.callSession(this,"/v1/edit",Api.obj("id",mid,"body",textVal),session);
+                JSONObject reqBody;
+                boolean isE2eeEdit=m.optBoolean("e2ee_active",false);
+                if(isE2eeEdit){
+                    JSONObject kd=Api.callSession(this,"/v1/keys?target="+m.optLong("target"),null,session);
+                    JSONArray unenc=kd.optJSONArray("unencrypted_members");
+                    java.util.List<E2eeCrypto.RecipientDevice> devs=E2eeStore.parseDevices(kd);
+                    if((unenc!=null&&unenc.length()>0)||devs.isEmpty())throw new IOException("Não foi possível recifrar a mensagem E2EE.");
+                    E2eeCrypto.EncryptedMessage enc=E2eeCrypto.encryptMessage(m.optLong("sender"),m.optLong("target"),m.optString("client_id",""),mediaKind.isEmpty()?null:mediaKind,textVal,null,devs);
+                    reqBody=Api.obj("id",mid,"body",enc.body,"e2ee",E2eeStore.toWireE2ee(enc));
+                }else{
+                    reqBody=Api.obj("id",mid,"body",textVal);
+                }
+                JSONObject res=Api.callSession(this,"/v1/edit",reqBody,session);
                 runOnUiThread(()->{
                     dialog.dismiss();
                     if(!logged||listing||target!=dest||!session.equals(Api.token(this)))return;
-                    String newBody=res.optString("body",textVal);
+                    String newBody=isE2eeEdit?(isImage&&textVal.isEmpty()?"📷 Imagem":textVal):res.optString("body",textVal);
                     Object newEdited=res.isNull("edited_at")?JSONObject.NULL:res.optLong("edited_at");
                     for(int i=0;i<historySnapshot.length();i++){
                         JSONObject row=historySnapshot.optJSONObject(i);
@@ -1742,7 +1830,28 @@ public class MainActivity extends Activity {
                         if(dlg[0]!=null)dlg[0].dismiss();
                         String cid=UUID.randomUUID().toString();
                         io.execute(()->{try{
-                            Api.callSession(this,"/v1/forward",Api.obj("source_id",mid,"target",destId,"client_id",cid),session);
+                            JSONObject req=Api.obj("source_id",mid,"target",destId,"client_id",cid);
+                            boolean srcE2ee=m.optBoolean("e2ee_active",false);
+                            long myUid=Api.prefs(this).getLong("uid",0);
+                            if(srcE2ee||E2eeStore.isSupported(this)){
+                                JSONObject kd=Api.callSession(this,"/v1/keys?target="+destId,null,session);
+                                JSONArray unenc=kd.optJSONArray("unencrypted_members");
+                                java.util.List<E2eeCrypto.RecipientDevice> devs=E2eeStore.parseDevices(kd);
+                                long mySid=E2eeStore.currentSid(this);
+                                boolean hasSelf=false;for(E2eeCrypto.RecipientDevice d:devs)if(d.sid==mySid){hasSelf=true;break;}
+                                boolean canE2ee=(unenc==null||unenc.length()==0)&&hasSelf&&!devs.isEmpty();
+                                if(srcE2ee&&!canE2ee)throw new IOException("Não é possível encaminhar mensagem E2EE para conversa com membro sem atualização.");
+                                if(canE2ee){
+                                    String mk=m.isNull("media_kind")?"":m.optString("media_kind","");
+                                    byte[] mediaBytes=mk.isEmpty()?null:fetchMedia(mid,session);
+                                    String plainText="image".equals(mk)?ChatPresentation.imageCaption(m.optString("body","")):"audio".equals(mk)?"":m.optString("body","");
+                                    E2eeCrypto.EncryptedMessage enc=E2eeCrypto.encryptMessage(myUid,destId,cid,mk.isEmpty()?null:mk,plainText,mediaBytes,devs);
+                                    req.put("body",enc.body);
+                                    req.put("e2ee",E2eeStore.toWireE2ee(enc));
+                                    if(enc.mediaEnvelope!=null)req.put("media",Base64.encodeToString(enc.mediaEnvelope,Base64.NO_WRAP));
+                                }
+                            }
+                            Api.callSession(this,"/v1/forward",req,session);
                             runOnUiThread(()->{
                                 if(!logged||!session.equals(Api.token(this)))return;
                                 Toast.makeText(this,"Mensagem encaminhada para "+destName,Toast.LENGTH_SHORT).show();
@@ -1762,6 +1871,7 @@ public class MainActivity extends Activity {
         io.execute(()->{try{
             JSONObject res=Api.callSession(this,"/v1/pin",Api.obj("id",mid),session);
             JSONObject pinned=res.optJSONObject("pinned");
+            E2eeStore.decryptPinnedInPlace(this,pinned);
             runOnUiThread(()->{
                 if(!logged||listing||target!=dest||!session.equals(Api.token(this)))return;
                 currentPinned=pinned;updatePinnedBanner();
@@ -1775,6 +1885,7 @@ public class MainActivity extends Activity {
         showTracked(new AlertDialog.Builder(this).setTitle("Desafixar aviso?").setMessage("A mensagem continuará no histórico da conversa.").setNegativeButton("Cancelar",null).setPositiveButton("Desafixar",(d,w)->io.execute(()->{try{
             JSONObject res=Api.callSession(this,"/v1/unpin",Api.obj("target",dest,"id",pinnedId),session);
             JSONObject pinned=res.optJSONObject("pinned");
+            E2eeStore.decryptPinnedInPlace(this,pinned);
             runOnUiThread(()->{
                 if(!logged||listing||target!=dest||!session.equals(Api.token(this)))return;
                 currentPinned=pinned;updatePinnedBanner();
@@ -1833,16 +1944,19 @@ public class MainActivity extends Activity {
                 target=senderId;targetName=senderName;chat();setReplyFromMessage(m,uid,true);if(input!=null)input.requestFocus();
             });
         }
-        if(ChatPresentation.canEditMessage(own,false,m.optString("media_kind",""),m.optLong("created",0),System.currentTimeMillis()/1000L)){
+        boolean unavail=m.optBoolean("e2ee_unavailable",false);
+        if(!unavail&&ChatPresentation.canEditMessage(own,false,m.optString("media_kind",""),m.optLong("created",0),System.currentTimeMillis()/1000L)){
             Button editBtn=button("Editar");editBtn.setMinHeight(dp(48));panel.addView(editBtn,new LinearLayout.LayoutParams(-1,-2));
             editBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();showEditMessageDialog(m);});
         }
-        Button fwdBtn=button("Encaminhar");fwdBtn.setMinHeight(dp(48));panel.addView(fwdBtn,new LinearLayout.LayoutParams(-1,-2));
-        fwdBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();showForwardDialog(m);});
+        if(!unavail){
+            Button fwdBtn=button("Encaminhar");fwdBtn.setMinHeight(dp(48));panel.addView(fwdBtn,new LinearLayout.LayoutParams(-1,-2));
+            fwdBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();showForwardDialog(m);});
+        }
         boolean isPinned=currentPinned!=null&&currentPinned.optLong("id",0)==mid;
         Button pinBtn=button(isPinned?"Desafixar aviso":"Fixar no topo");pinBtn.setMinHeight(dp(48));panel.addView(pinBtn,new LinearLayout.LayoutParams(-1,-2));
         pinBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();if(isPinned)confirmUnpinMessage();else pinMessage(mid);});
-        String copyable=ChatPresentation.copyableText(false,m.optString("media_kind",""),m.optString("body",""));
+        String copyable=unavail?"":ChatPresentation.copyableText(false,m.optString("media_kind",""),m.optString("body",""));
         if(!copyable.isEmpty()){
             Button copyBtn=button("Copiar");copyBtn.setMinHeight(dp(48));panel.addView(copyBtn,new LinearLayout.LayoutParams(-1,-2));
             copyBtn.setOnClickListener(v->{
@@ -1865,12 +1979,15 @@ public class MainActivity extends Activity {
             final JSONArray pending=anchor==0?queued:new JSONArray();
             if(anchor==0){
                 JSONArray cached=LocalHistory.get(this,session,uid,dest);
+                if(cached!=null)E2eeStore.decryptArrayInPlace(this,cached);
                 runOnUiThread(()->{if(logged&&!listing&&scroll==current&&target==dest&&historyAnchor==0&&session.equals(Api.token(this))&&loadedTarget!=dest){historySnapshot=cached==null?new JSONArray():cached;render(historySnapshot,dest,pending,false);}});
             }
             try{JSONObject res=Api.callSession(this,"/v1/history",anchor==0?Api.obj("target",dest):Api.obj("target",dest,"anchor",anchor),session);
                 JSONArray latest=res.getJSONArray("messages");
+                E2eeStore.decryptArrayInPlace(this,latest);
                 boolean more=res.optBoolean("has_more",false);
                 JSONObject pinned=res.optJSONObject("pinned");
+                E2eeStore.decryptPinnedInPlace(this,pinned);
                 JSONArray typingArr=res.optJSONArray("typing");
                 long peerAvatar=res.optLong("avatar_updated",0);
                 if(anchor==0)LocalHistory.put(this,session,uid,dest,latest);
@@ -1994,7 +2111,7 @@ public class MainActivity extends Activity {
             int recipients=m.optInt("recipients"),answered=m.optInt("replied");
             String receipt=own?(m.optInt("important")!=0&&recipients>0?" · "+answered+"/"+recipients+" respostas":answered>0?" · Respondida":m.optInt("seen")>=recipients&&m.optInt("seen")>0?" ✓✓":m.optInt("delivered")>=recipients&&m.optInt("delivered")>0?" ✓✓":" ✓"):"";
             boolean edited=!m.isNull("edited_at")&&m.optLong("edited_at",0)>0;
-            TextView stamp=text(ChatPresentation.formatTimestampMeta(time,edited,receipt),11);stamp.setGravity(Gravity.END);stamp.setTextColor(own&&m.optInt("seen")>0?0xff74c9ff:MUTED);bubble.addView(stamp);
+            TextView stamp=text(ChatPresentation.formatTimestampMeta(time,edited,m.optBoolean("e2ee_active",false),receipt),11);stamp.setGravity(Gravity.END);stamp.setTextColor(own&&m.optInt("seen")>0?0xff74c9ff:MUTED);bubble.addView(stamp);
             bubble.setOnLongClickListener(v->{showMessageActions(m);return true;});
             if(!own){
                 if(m.optInt("important")!=0&&m.has("my_replied")&&m.optLong("my_replied")==0){Button answer=button("Responder");bubble.addView(answer);answer.setOnClickListener(v->{setReplyFromMessage(m,uid);if(input!=null)input.requestFocus();});}

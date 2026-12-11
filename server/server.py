@@ -25,9 +25,20 @@ import vault as vault_mod
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "1.7.0"
-VERSION_CODE = 170
+VERSION = "1.8.0"
+VERSION_CODE = 180
 VAULT = None
+E2EE_PREFIX = "e2ee1:"
+E2EE_MEDIA_MAGIC = b"E2E1"
+E2EE_BODY_RE = re.compile(r"^e2ee1:[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22,}\Z")
+E2EE_SPKI_RE = re.compile(r"^[A-Za-z0-9_-]{122}\Z")
+E2EE_KID_RE = re.compile(r"^[0-9a-f]{32}\Z")
+E2EE_WRAP_RE = re.compile(r"^[A-Za-z0-9_-]{80}\Z")
+E2EE_P256_SPKI_PREFIX = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
+E2EE_BODY_MAX_CHARS = 24576
+E2EE_MEDIA_MIN_BYTES = 33
+E2EE_MEDIA_MAX_BYTES = 1048608
+E2EE_MAX_ENVELOPES = 256
 SEARCH_BATCH_SIZE = 500
 SEARCH_MAX_MATCHES = 100
 SEARCH_MAX_SCANNED = 50000
@@ -46,6 +57,7 @@ WEB_FILES = {"/": ("index.html", "text/html; charset=utf-8"),
              "/app/": ("app.html", "text/html; charset=utf-8"),
              "/app/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
              "/app/sw.js": ("sw.js", "text/javascript; charset=utf-8"),
+             "/app/e2ee.js": ("e2ee.js", "text/javascript; charset=utf-8"),
              "/app/app.js": ("app.js", "text/javascript; charset=utf-8"),
              "/app/style.css": ("style.css", "text/css; charset=utf-8"),
              **{f"/app/icon-{n}.png": (f"icon-{n}.png", "image/png") for n in (180,192,512)}}
@@ -78,6 +90,11 @@ CREATE TABLE IF NOT EXISTS rate_limits(id INTEGER PRIMARY KEY AUTOINCREMENT, buc
 CREATE INDEX IF NOT EXISTS rate_limits_bucket_ts ON rate_limits(bucket, ts);
 CREATE TABLE IF NOT EXISTS session_meta(sid INTEGER PRIMARY KEY AUTOINCREMENT, digest TEXT UNIQUE NOT NULL REFERENCES sessions(digest) ON DELETE CASCADE, label TEXT NOT NULL, created INTEGER NOT NULL, last_seen INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS vault_meta(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, key_id TEXT NOT NULL, canary TEXT NOT NULL, created INTEGER NOT NULL, migrated_at INTEGER);
+CREATE TABLE IF NOT EXISTS device_keys(session TEXT PRIMARY KEY REFERENCES sessions(digest) ON DELETE CASCADE, uid INTEGER NOT NULL REFERENCES accounts(id), kid TEXT NOT NULL, pub_spki TEXT NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS e2ee_messages(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, version INTEGER NOT NULL, epk TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS e2ee_envelopes(mid INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, session TEXT NOT NULL REFERENCES sessions(digest) ON DELETE CASCADE, kid TEXT NOT NULL, wrapped TEXT NOT NULL, PRIMARY KEY(mid, session));
+CREATE INDEX IF NOT EXISTS device_keys_uid ON device_keys(uid);
+CREATE INDEX IF NOT EXISTS e2ee_env_session ON e2ee_envelopes(session, mid);
 CREATE INDEX IF NOT EXISTS push_session ON push_subscriptions(session);
 CREATE INDEX IF NOT EXISTS message_target ON messages(target,id);
 CREATE INDEX IF NOT EXISTS receipt_user ON receipts(uid,mid);
@@ -423,9 +440,97 @@ def typing_for_chat(c,uid,target):
 def avatar_updated_for(c,target_uid):
     row=c.execute("SELECT updated FROM avatars WHERE uid=?",(target_uid,)).fetchone()
     return int(row["updated"]) if row is not None else 0
-def pinned_for_chat(c,uid,target):
+def validate_spki_b64url(spki_b64):
+    require(isinstance(spki_b64,str) and E2EE_SPKI_RE.fullmatch(spki_b64) is not None,400,"Chave pública E2EE inválida")
+    try:
+        der=base64.urlsafe_b64decode(spki_b64+"==")
+    except (ValueError,binascii.Error):
+        raise Problem(400,"Chave pública E2EE inválida")
+    require(len(der)==91 and der[:26]==E2EE_P256_SPKI_PREFIX and der[26]==0x04,400,"Chave pública E2EE inválida")
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import serialization
+    try:
+        pub=serialization.load_der_public_key(der)
+    except Exception:
+        raise Problem(400,"Chave pública E2EE inválida")
+    require(isinstance(pub,ec.EllipticCurvePublicKey) and isinstance(pub.curve,ec.SECP256R1),400,"Chave pública E2EE inválida")
+    return der,hashlib.sha256(der).hexdigest()[:32]
+def ensure_session_meta(c,token_digest,default_label):
+    row=c.execute("SELECT sid FROM session_meta WHERE digest=?",(token_digest,)).fetchone()
+    if row is not None:
+        return int(row["sid"])
+    ts=now()
+    srow=c.execute("SELECT expires FROM sessions WHERE digest=?",(token_digest,)).fetchone()
+    created=max(0,int(srow["expires"])-30*86400) if srow is not None else ts
+    c.execute("INSERT OR IGNORE INTO session_meta(digest,label,created,last_seen) VALUES(?,?,?,?)",(token_digest,default_label,created,ts))
+    row=c.execute("SELECT sid FROM session_meta WHERE digest=?",(token_digest,)).fetchone()
+    return int(row["sid"])
+def parse_e2ee_payload(c,e2ee_obj,allowed_uids):
+    require(isinstance(e2ee_obj,dict),400,"Envelope E2EE inválido")
+    ver=e2ee_obj.get("v")
+    require(type(ver) is int and ver==1,400,"Versão E2EE não suportada")
+    epk=e2ee_obj.get("epk")
+    validate_spki_b64url(epk)
+    envelopes=e2ee_obj.get("envelopes")
+    require(isinstance(envelopes,dict) and 1<=len(envelopes)<=E2EE_MAX_ENVELOPES,400,"Envelopes E2EE inválidos")
+    parsed_sids=[]
+    for sid_key,env in envelopes.items():
+        require(isinstance(sid_key,str) and sid_key.isdigit() and int(sid_key)>=1,400,"Sessão de envelope E2EE inválida")
+        require(isinstance(env,dict),400,"Envelope E2EE inválido")
+        kid=env.get("kid")
+        w=env.get("w")
+        require(isinstance(kid,str) and E2EE_KID_RE.fullmatch(kid) is not None,400,"Identificador de chave E2EE inválido")
+        require(isinstance(w,str) and E2EE_WRAP_RE.fullmatch(w) is not None,400,"Chave cifrada E2EE inválida")
+        try:
+            raw_w=base64.urlsafe_b64decode(w)
+        except (ValueError,binascii.Error):
+            raise Problem(400,"Chave cifrada E2EE inválida")
+        require(len(raw_w)==60,400,"Chave cifrada E2EE inválida")
+        parsed_sids.append((int(sid_key),kid,w))
+    sid_list=[s for s,_,_ in parsed_sids]
+    placeholders=",".join("?" for _ in sid_list)
+    active_rows=c.execute(
+        f"SELECT sm.sid,sm.digest,s.uid FROM session_meta sm JOIN sessions s ON s.digest=sm.digest WHERE sm.sid IN ({placeholders}) AND s.expires>?",
+        (*sid_list,now()),
+    ).fetchall()
+    allowed_set=set(allowed_uids)
+    sid_to_digest={}
+    for r in active_rows:
+        require(int(r["uid"]) in allowed_set,400,"Envelope E2EE destinado a sessão fora da conversa")
+        sid_to_digest[int(r["sid"])]=r["digest"]
+    resolved=[]
+    for sid_int,kid,w in parsed_sids:
+        sd=sid_to_digest.get(sid_int)
+        if sd is not None:
+            resolved.append((sd,kid,w))
+    require(bool(resolved),400,"Nenhum dispositivo ativo nos envelopes E2EE")
+    return ver,epk,resolved
+def save_e2ee_message(c,mid,ver,epk,resolved_envelopes):
+    c.execute("DELETE FROM e2ee_envelopes WHERE mid=?",(mid,))
+    c.execute("INSERT INTO e2ee_messages(mid,version,epk) VALUES(?,?,?) ON CONFLICT(mid) DO UPDATE SET version=excluded.version,epk=excluded.epk",(mid,ver,epk))
+    c.executemany("INSERT INTO e2ee_envelopes(mid,session,kid,wrapped) VALUES(?,?,?,?)",[(mid,sd,kid,w) for sd,kid,w in resolved_envelopes])
+def e2ee_for_messages(c,mids,session_digest):
+    uniq=list(dict.fromkeys(m for m in mids if m is not None))
+    if not uniq: return {}
+    placeholders=",".join("?" for _ in uniq)
+    meta_rows=c.execute(f"SELECT mid,version,epk FROM e2ee_messages WHERE mid IN ({placeholders})",tuple(uniq)).fetchall()
+    if not meta_rows: return {}
+    env_map={}
+    if session_digest:
+        env_rows=c.execute(f"SELECT mid,kid,wrapped FROM e2ee_envelopes WHERE session=? AND mid IN ({placeholders})",(session_digest,*uniq)).fetchall()
+        env_map={r["mid"]:r for r in env_rows}
+    out={}
+    for r in meta_rows:
+        mid=r["mid"]
+        env=env_map.get(mid)
+        if env is not None:
+            out[mid]={"v":r["version"],"epk":r["epk"],"kid":env["kid"],"w":env["wrapped"]}
+        else:
+            out[mid]={"v":r["version"],"missing_key":True}
+    return out
+def pinned_for_chat(c,uid,target,session_digest=None):
     ca,cb=chat_key(uid,target)
-    row=c.execute("""SELECT pm.mid AS id,m.sender,a.name AS sender_name,m.body,
+    row=c.execute("""SELECT pm.mid AS id,m.sender,m.target,m.client_id,a.name AS sender_name,m.body,
         (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
         em.edited_at,pm.pinned_by,pb.name AS pinned_by_name,pm.pinned_at
         FROM pinned_messages pm
@@ -439,6 +544,11 @@ def pinned_for_chat(c,uid,target):
     if row is None: return None
     d=dict(row)
     d["body"]=dec_text(d["body"],"messages","body",d["id"])
+    e2ee_info=e2ee_for_messages(c,[d["id"]],session_digest).get(d["id"])
+    if e2ee_info is not None:
+        d["e2ee"]=e2ee_info
+        d["preview"]="🔒 Mensagem criptografada"
+        return d
     kind=d["media_kind"]
     body=d["body"]
     if kind=="image":
@@ -450,22 +560,34 @@ def pinned_for_chat(c,uid,target):
         preview=body[:160]
     d["preview"]=preview
     return d
-def _hydrate_message_rows(c,rows,uid):
+def _hydrate_message_rows(c,rows,uid,session_digest=None):
     items=[dict(r) for r in rows]
-    rx=reactions_for_messages(c,[item["id"] for item in items],uid)
+    mids=[item["id"] for item in items]
+    rx=reactions_for_messages(c,mids,uid)
+    reply_ids=[item["_reply_id"] for item in items if item.get("_reply_id") is not None]
+    e2ee_map=e2ee_for_messages(c,mids+reply_ids,session_digest)
     for item in items:
         item["body"]=dec_text(item["body"],"messages","body",item["id"])
+        e2ee_info=e2ee_map.get(item["id"])
+        if e2ee_info is not None:
+            item["e2ee"]=e2ee_info
         rid=item.pop("_reply_id",None)
         rbody_raw=item.pop("_reply_body",None)
         rdel=bool(item.pop("_reply_deleted",0))
         rkind=item.pop("_reply_media_kind",None)
+        rtarget=item.pop("_reply_target",None)
+        rclient_id=item.pop("_reply_client_id",None)
         if rid is None:
             item["reply_preview"]=None
         elif rdel:
             item["reply_preview"]=DELETED_BODY
         else:
             rbody=dec_text(rbody_raw,"messages","body",rid)
-            if rkind=="image" and rbody!="📷 Imagem":
+            re2ee=e2ee_map.get(rid)
+            if re2ee is not None:
+                item["reply_preview"]=rbody
+                item["reply_e2ee"]={"id":rid,"sender":item["reply_sender"],"target":rtarget,"client_id":rclient_id,"media_kind":rkind,"e2ee":re2ee}
+            elif rkind=="image" and rbody!="📷 Imagem":
                 item["reply_preview"]="📷 "+rbody[:158]
             else:
                 item["reply_preview"]=rbody[:160]
@@ -490,13 +612,15 @@ _MSG_SELECT_SQL="""SELECT m.*,a.name AS sender_name,
       (p.id IS NOT NULL AND p.target=0 AND m.target!=0) AS reply_from_group,
       p.id AS _reply_id,
       p.body AS _reply_body,
+      p.target AS _reply_target,
+      p.client_id AS _reply_client_id,
       EXISTS(SELECT 1 FROM deleted_messages pd WHERE pd.mid=p.id) AS _reply_deleted,
       (SELECT kind FROM attachments pa WHERE pa.mid=p.id) AS _reply_media_kind
       FROM messages m JOIN accounts a ON a.id=m.sender LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
       LEFT JOIN edited_messages em ON em.mid=m.id
       LEFT JOIN messages p ON p.id=m.reply AND (p.sender=? OR EXISTS(SELECT 1 FROM receipts pr WHERE pr.mid=p.id AND pr.uid=?))
       LEFT JOIN accounts pa_acc ON pa_acc.id=p.sender"""
-def search_message_rows(c,uid,target,query):
+def search_message_rows(c,uid,target,query,session_digest=None):
     needle=query.casefold()
     if target==0:
         join_sql="LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?"
@@ -525,6 +649,8 @@ def search_message_rows(c,uid,target,query):
             last_id=row["id"]
             scanned+=1
             plain=dec_text(row["body"],"messages","body",row["id"])
+            if plain.startswith(E2EE_PREFIX):
+                continue
             if needle in plain.casefold():
                 matched_ids.append(row["id"])
                 if len(matched_ids)>=SEARCH_MAX_MATCHES:
@@ -540,10 +666,10 @@ def search_message_rows(c,uid,target,query):
         f"{_MSG_SELECT_SQL} WHERE m.id IN ({placeholders}) ORDER BY m.id ASC",
         (uid,uid,uid,*matched_ids),
     ).fetchall()
-    return _hydrate_message_rows(c,rows,uid)
-def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,limit=None):
+    return _hydrate_message_rows(c,rows,uid,session_digest)
+def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,limit=None,session_digest=None):
     if query is not None:
-        return search_message_rows(c,uid,target,query)
+        return search_message_rows(c,uid,target,query,session_digest=session_digest)
     if target==0:
         where="m.target=0 AND (m.sender=? OR r.uid=?)"
         args=(uid,uid)
@@ -559,14 +685,15 @@ def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,lim
     order="ASC" if newer else "DESC"
     if limit is None: limit=50 if (anchor is not None or before is not None) else 100
     rows=c.execute(f"{_MSG_SELECT_SQL} WHERE {where} ORDER BY m.id {order} LIMIT {limit}",(uid,uid,uid,*args)).fetchall()
-    return _hydrate_message_rows(c,rows if newer else list(reversed(rows)),uid)
-def message_page(c,uid,target,anchor=None,before=None,page_size=100):
-    raw=message_rows(c,uid,target,anchor=anchor,before=before,limit=page_size+1)
+    return _hydrate_message_rows(c,rows if newer else list(reversed(rows)),uid,session_digest)
+def message_page(c,uid,target,anchor=None,before=None,page_size=100,session_digest=None):
+    raw=message_rows(c,uid,target,anchor=anchor,before=before,limit=page_size+1,session_digest=session_digest)
     has_more=len(raw)>page_size
     if has_more: raw=raw[-page_size:]
     return raw,has_more
-def conversations(c,uid):
+def conversations(c,uid,session_digest=None):
     contacts=[{"id":0,"name":"Família","avatar_updated":0}]+[dict(r) for r in c.execute("SELECT a.id,a.name,COALESCE(av.updated,0) AS avatar_updated FROM accounts a LEFT JOIN avatars av ON av.uid=a.id WHERE a.id!=? AND a.id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY a.name",(uid,))]
+    last_ids=[]
     for contact in contacts:
         target=contact["id"]
         if target==0:
@@ -575,7 +702,7 @@ def conversations(c,uid):
         else:
             where="((m.sender=? AND m.target=?) OR (m.sender=? AND m.target=?))"
             args=(uid,target,target,uid)
-        row=c.execute(f"""SELECT m.id,m.body,m.created,m.sender,a.name AS sender_name,
+        row=c.execute(f"""SELECT m.id,m.body,m.created,m.sender,m.target,m.client_id,a.name AS sender_name,
             (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
             EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
             FROM messages m JOIN accounts a ON a.id=m.sender
@@ -587,7 +714,13 @@ def conversations(c,uid):
         if last is not None:
             last["body"]=dec_text(last["body"],"messages","body",last["id"])
             last["deleted"]=bool(last["deleted"])
+            last_ids.append(last["id"])
         contact.update({"last":last,"unread":unread})
+    e2ee_map=e2ee_for_messages(c,last_ids,session_digest)
+    for contact in contacts:
+        last=contact["last"]
+        if last is not None and last["id"] in e2ee_map:
+            last["e2ee"]=e2ee_map[last["id"]]
     return sorted(contacts,key=lambda x:(-(x["last"]["id"] if x["last"] else 0),x["id"]!=0,x["name"].lower()))
 class Handler(BaseHTTPRequestHandler):
     protocol_version="HTTP/1.0"
@@ -783,30 +916,86 @@ class Handler(BaseHTTPRequestHandler):
                 try: after=int(query.get("after",["0"])[0])
                 except ValueError: raise Problem(400,"Cursor inválido")
                 require(0<=after<2**63)
+                cur_digest=digest(self.auth_token())
                 deadline=time.monotonic()+22
                 while True:
                     with db() as c:
                         self.auth(c)
-                        rows=c.execute("""SELECT m.id,m.sender,m.target,m.body,m.important,a.name AS sender_name
+                        rows=c.execute("""SELECT m.id,m.sender,m.target,m.body,m.important,m.client_id,a.name AS sender_name,
+                            (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind
                             FROM receipts r JOIN messages m ON m.id=r.mid JOIN accounts a ON a.id=m.sender
                             WHERE r.uid=? AND m.id>? AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) ORDER BY m.id LIMIT 50""",(uid,after)).fetchall()
                         if rows or time.monotonic()>=deadline:
+                            e2ee_map=e2ee_for_messages(c,[r["id"] for r in rows],cur_digest)
                             events=[]
                             for r in rows:
                                 d=dict(r)
                                 d["body"]=dec_text(d["body"],"messages","body",d["id"])
+                                if d["id"] in e2ee_map:
+                                    d["e2ee"]=e2ee_map[d["id"]]
                                 events.append(d)
                             return self.send_json(200,{"events":events})
                     with WAKE: WAKE.wait(timeout=min(1,max(0,deadline-time.monotonic())))
-            data=self.body(1500000 if path=="/v1/send" else 300000 if path=="/v1/avatar" else 65536 if path=="/v1/edit" else 16384) if method=="POST" else {}
+            data=self.body(1900000 if path in ("/v1/send","/v1/forward") else 300000 if path=="/v1/avatar" else 98304 if path=="/v1/edit" else 16384) if method=="POST" else {}
+            cur_digest=digest(self.auth_token())
+            default_lbl=normalize_device_label(None,self.headers.get("X-FamilyChat-Web")=="1",self.headers.get("User-Agent",""))
             notify_new_mid=None
             clear_typing_target=None
             clear_typing_uid=None
             with db() as c:
                 self.auth(c)
                 if path=="/v1/me" and method=="GET":
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
                     me_row=c.execute("SELECT name FROM accounts WHERE id=?",(uid,)).fetchone()
-                    result={"admin":is_admin(c,uid),"uid":uid,"name":me_row["name"] if me_row else "","avatar_updated":avatar_updated_for(c,uid),"encryption_at_rest":bool(VAULT is not None)}
+                    sid=ensure_session_meta(c,cur_digest,default_lbl)
+                    dk=c.execute("SELECT kid FROM device_keys WHERE session=?",(cur_digest,)).fetchone()
+                    result={"admin":is_admin(c,uid),"uid":uid,"name":me_row["name"] if me_row else "","avatar_updated":avatar_updated_for(c,uid),"encryption_at_rest":bool(VAULT is not None),"sid":sid,"e2ee_supported":True,"has_device_key":dk is not None,"kid":dk["kid"] if dk is not None else None}
+                elif path=="/v1/keys/publish" and method=="POST":
+                    require(allow("keys-publish:"+str(uid),30,60),429,"Muitas solicitações")
+                    pub_spki=data.get("pub_spki")
+                    _,kid=validate_spki_b64url(pub_spki)
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    sid=ensure_session_meta(c,cur_digest,default_lbl)
+                    ts=now()
+                    c.execute("""INSERT INTO device_keys(session,uid,kid,pub_spki,created,updated) VALUES(?,?,?,?,?,?)
+                        ON CONFLICT(session) DO UPDATE SET uid=excluded.uid,kid=excluded.kid,pub_spki=excluded.pub_spki,updated=excluded.updated""",
+                        (cur_digest,uid,kid,pub_spki,ts,ts))
+                    result={"ok":True,"sid":sid,"kid":kid}
+                elif path=="/v1/keys" and method=="GET":
+                    query=parse_qs(urlsplit(self.path).query)
+                    raw_target=query.get("target",[None])[0]
+                    require(raw_target is not None and raw_target.isdigit(),400,"Conversa inválida")
+                    target=integer(int(raw_target),0)
+                    require(target!=uid,400,"Conversa inválida")
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    ts=now()
+                    c.execute("DELETE FROM sessions WHERE expires<=?",(ts,))
+                    if target==0:
+                        participants=[dict(r) for r in c.execute("SELECT id,name FROM accounts WHERE id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY id").fetchall()]
+                    else:
+                        peer=c.execute("SELECT id,name FROM accounts WHERE id=? AND id NOT IN (SELECT uid FROM disabled_accounts)",(target,)).fetchone()
+                        require(peer is not None,404,"Contato não encontrado")
+                        me_acc=c.execute("SELECT id,name FROM accounts WHERE id=?",(uid,)).fetchone()
+                        participants=[dict(me_acc),dict(peer)] if me_acc else [dict(peer)]
+                    p_ids=[p["id"] for p in participants]
+                    placeholders=",".join("?" for _ in p_ids)
+                    c.execute(f"""INSERT OR IGNORE INTO session_meta(digest,label,created,last_seen)
+                        SELECT s.digest,'Sessão anterior',MAX(0,s.expires-2592000),?
+                        FROM sessions s LEFT JOIN session_meta sm ON sm.digest=s.digest
+                        WHERE s.uid IN ({placeholders}) AND s.expires>? AND sm.digest IS NULL""",(ts,*p_ids,ts))
+                    dev_rows=c.execute(f"""SELECT sm.sid,dk.uid,dk.kid,dk.pub_spki,sm.label
+                        FROM device_keys dk
+                        JOIN sessions s ON s.digest=dk.session
+                        JOIN session_meta sm ON sm.digest=dk.session
+                        WHERE dk.uid IN ({placeholders}) AND s.expires>?
+                        ORDER BY dk.uid ASC,sm.sid ASC""",(*p_ids,ts)).fetchall()
+                    devices=[{"sid":int(r["sid"]),"uid":int(r["uid"]),"kid":r["kid"],"pub_spki":r["pub_spki"],"label":r["label"]} for r in dev_rows]
+                    uids_with_keys={d["uid"] for d in devices}
+                    unencrypted=[{"uid":p["id"],"name":p["name"]} for p in participants if p["id"] not in uids_with_keys]
+                    result={"target":target,"devices":devices,"participants_total":len(participants),"participants_with_keys":len(uids_with_keys),"unencrypted_members":unencrypted}
                 elif path=="/v1/avatar" and method=="POST":
                     require(allow("avatar:"+str(uid),20,3600),429,"Aguarde antes de alterar a foto novamente")
                     raw_b64=data.get("data")
@@ -866,18 +1055,18 @@ class Handler(BaseHTTPRequestHandler):
                 elif path=="/v1/sessions" and method=="GET":
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
-                    cur_digest=digest(self.auth_token())
                     ts=now()
-                    default_lbl=normalize_device_label(None,self.headers.get("X-FamilyChat-Web")=="1",self.headers.get("User-Agent",""))
                     c.execute("DELETE FROM sessions WHERE uid=? AND expires<=?",(uid,ts))
                     c.execute("""INSERT OR IGNORE INTO session_meta(digest,label,created,last_seen)
                         SELECT s.digest,CASE WHEN s.digest=? THEN ? ELSE 'Sessão anterior' END,MAX(0,s.expires-2592000),?
                         FROM sessions s LEFT JOIN session_meta sm ON sm.digest=s.digest
                         WHERE s.uid=? AND sm.digest IS NULL""",(cur_digest,default_lbl,ts,uid))
-                    rows=c.execute("""SELECT sm.sid AS id,sm.label,sm.created,sm.last_seen,s.expires,(s.digest=?) AS current
+                    rows=c.execute("""SELECT sm.sid AS id,sm.label,sm.created,sm.last_seen,s.expires,(s.digest=?) AS current,
+                        dk.kid AS kid
                         FROM sessions s JOIN session_meta sm ON sm.digest=s.digest
+                        LEFT JOIN device_keys dk ON dk.session=s.digest
                         WHERE s.uid=? ORDER BY (s.digest=?) DESC,sm.last_seen DESC,sm.sid DESC""",(cur_digest,uid,cur_digest)).fetchall()
-                    result={"sessions":[{**dict(r),"current":bool(r["current"])} for r in rows]}
+                    result={"sessions":[{**dict(r),"current":bool(r["current"]),"has_e2ee":bool(r["kid"])} for r in rows]}
                 elif path=="/v1/sessions/revoke" and method=="POST":
                     require(allow("sessions-revoke:"+str(uid),30,60),429,"Muitas solicitações")
                     sid=integer(data.get("id"),1)
@@ -958,24 +1147,29 @@ class Handler(BaseHTTPRequestHandler):
                 elif path=="/v1/people" and method=="GET":
                     result={"people":[dict(r) for r in c.execute("SELECT a.id,a.name,COALESCE(av.updated,0) AS avatar_updated FROM accounts a LEFT JOIN avatars av ON av.uid=a.id WHERE a.id!=? AND a.id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY a.name",(uid,))]}
                 elif path=="/v1/conversations" and method=="GET":
-                    result={"conversations":conversations(c,uid),"unread":unread_count(c,uid)}
+                    result={"conversations":conversations(c,uid,session_digest=cur_digest),"unread":unread_count(c,uid)}
                 elif path=="/v1/pending-replies" and method=="GET":
-                    rows=c.execute("""SELECT m.id,m.sender,m.target,m.body,m.important,a.name AS sender_name
+                    rows=c.execute("""SELECT m.id,m.sender,m.target,m.body,m.important,m.client_id,a.name AS sender_name,
+                        (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind
                         FROM receipts r JOIN messages m ON m.id=r.mid JOIN accounts a ON a.id=m.sender
                         WHERE r.uid=? AND r.replied=0 AND m.important=1 AND m.created>=?
                         AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)
                         AND m.sender NOT IN (SELECT uid FROM disabled_accounts)
                         ORDER BY m.id DESC LIMIT 50""",(uid,now()-86400)).fetchall()
+                    e2ee_map=e2ee_for_messages(c,[r["id"] for r in rows],cur_digest)
                     pending=[]
                     for r in rows:
                         d=dict(r)
                         d["body"]=dec_text(d["body"],"messages","body",d["id"])
+                        if d["id"] in e2ee_map:
+                            d["e2ee"]=e2ee_map[d["id"]]
                         pending.append(d)
                     result={"pending":pending}
                 elif path=="/v1/reply-requests" and method=="GET":
                     # A sender sees their own requests and recipient receipts; a recipient
                     # sees only their own receipt, never another member's private status.
-                    query="""SELECT m.id,m.sender,m.target,m.body,m.created,
+                    query="""SELECT m.id,m.sender,m.target,m.body,m.created,m.client_id,
+                        (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
                         a.name AS sender_name,r.uid AS recipient_id,b.name AS recipient_name,
                         r.delivered,r.seen,r.replied,
                         EXISTS(SELECT 1 FROM disabled_accounts d WHERE d.uid=r.uid) AS disabled
@@ -983,31 +1177,41 @@ class Handler(BaseHTTPRequestHandler):
                         JOIN accounts a ON a.id=m.sender JOIN accounts b ON b.id=r.uid
                         WHERE m.important=1 AND {}=? AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)
                         ORDER BY (r.replied>0),m.id DESC,r.uid LIMIT 100"""
+                    sent_rows=c.execute(query.format("m.sender"),(uid,)).fetchall()
+                    recv_rows=c.execute(query.format("r.uid"),(uid,)).fetchall()
+                    e2ee_map=e2ee_for_messages(c,[r["id"] for r in sent_rows]+[r["id"] for r in recv_rows],cur_digest)
                     sent=[]
-                    for r in c.execute(query.format("m.sender"),(uid,)).fetchall():
+                    for r in sent_rows:
                         d=dict(r)
                         d["body"]=dec_text(d["body"],"messages","body",d["id"])
+                        if d["id"] in e2ee_map:
+                            d["e2ee"]=e2ee_map[d["id"]]
                         sent.append(d)
                     received=[]
-                    for r in c.execute(query.format("r.uid"),(uid,)).fetchall():
+                    for r in recv_rows:
                         d=dict(r)
                         d["body"]=dec_text(d["body"],"messages","body",d["id"])
+                        if d["id"] in e2ee_map:
+                            d["e2ee"]=e2ee_map[d["id"]]
                         received.append(d)
                     result={"sent":sent,"received":received}
                 elif path=="/v1/media" and method=="POST":
                     mid=integer(data.get("id"),1)
-                    row=c.execute("""SELECT a.kind,a.content FROM attachments a JOIN messages m ON m.id=a.mid
+                    row=c.execute("""SELECT a.kind,a.content,m.sender,m.target,m.client_id FROM attachments a JOIN messages m ON m.id=a.mid
                         WHERE a.mid=? AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)
                         AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts WHERE mid=m.id AND uid=?))""",(mid,uid,uid)).fetchone()
                     require(row is not None,404,"Mídia indisponível")
                     raw=dec_blob(row["content"],"attachments","content",mid)
-                    result={"kind":row["kind"],"data":base64.b64encode(raw).decode("ascii")}
+                    e2ee_info=e2ee_for_messages(c,[mid],cur_digest).get(mid)
+                    result={"kind":row["kind"],"data":base64.b64encode(raw).decode("ascii"),"sender":row["sender"],"target":row["target"],"client_id":row["client_id"]}
+                    if e2ee_info is not None:
+                        result["e2ee"]=e2ee_info
                 elif path=="/v1/search" and method=="POST":
                     require(allow("search:"+str(uid),30,60),429,"Muitas buscas")
                     target=integer(data.get("target"))
                     query=data.get("query")
                     require(target!=uid and isinstance(query,str) and 1<=len(query.strip())<=120)
-                    result={"messages":search_message_rows(c,uid,target,query.strip())}
+                    result={"messages":search_message_rows(c,uid,target,query.strip(),session_digest=cur_digest)}
                 elif path=="/v1/history" and method=="POST":
                     target=integer(data.get("target"))
                     require(target!=uid)
@@ -1019,16 +1223,16 @@ class Handler(BaseHTTPRequestHandler):
                     chat_avatar=0 if target==0 else avatar_updated_for(c,target)
                     if before is not None:
                         before=integer(before,1)
-                        msgs,has_more=message_page(c,uid,target,before=before,page_size=50)
-                        result={"messages":msgs,"has_more":has_more,"pinned":pinned_for_chat(c,uid,target),"typing":chat_typing,"avatar_updated":chat_avatar}
+                        msgs,has_more=message_page(c,uid,target,before=before,page_size=50,session_digest=cur_digest)
+                        result={"messages":msgs,"has_more":has_more,"pinned":pinned_for_chat(c,uid,target,session_digest=cur_digest),"typing":chat_typing,"avatar_updated":chat_avatar}
                     elif anchor is None:
-                        msgs,has_more=message_page(c,uid,target,page_size=100)
-                        result={"messages":msgs,"has_more":has_more,"pinned":pinned_for_chat(c,uid,target),"typing":chat_typing,"avatar_updated":chat_avatar}
+                        msgs,has_more=message_page(c,uid,target,page_size=100,session_digest=cur_digest)
+                        result={"messages":msgs,"has_more":has_more,"pinned":pinned_for_chat(c,uid,target,session_digest=cur_digest),"typing":chat_typing,"avatar_updated":chat_avatar}
                     else:
                         anchor=integer(anchor,1)
-                        older,has_more=message_page(c,uid,target,anchor=anchor,page_size=50)
+                        older,has_more=message_page(c,uid,target,anchor=anchor,page_size=50,session_digest=cur_digest)
                         require(older and older[-1]["id"]==anchor,404,"Mensagem indisponível nesta conversa")
-                        result={"messages":older+message_rows(c,uid,target,anchor=anchor,newer=True,limit=50),"has_more":has_more,"pinned":pinned_for_chat(c,uid,target),"typing":chat_typing,"avatar_updated":chat_avatar}
+                        result={"messages":older+message_rows(c,uid,target,anchor=anchor,newer=True,limit=50,session_digest=cur_digest),"has_more":has_more,"pinned":pinned_for_chat(c,uid,target,session_digest=cur_digest),"typing":chat_typing,"avatar_updated":chat_avatar}
                 elif path=="/v1/react" and method=="POST":
                     require(allow("react:"+str(uid),120,60),429,"Muitas solicitações")
                     mid=integer(data.get("id"),1)
@@ -1069,17 +1273,21 @@ class Handler(BaseHTTPRequestHandler):
                         c.execute("DELETE FROM reactions WHERE mid=?",(mid,))
                         c.execute("DELETE FROM edited_messages WHERE mid=?",(mid,))
                         c.execute("DELETE FROM pinned_messages WHERE mid=?",(mid,))
+                        c.execute("DELETE FROM e2ee_envelopes WHERE mid=?",(mid,))
+                        c.execute("DELETE FROM e2ee_messages WHERE mid=?",(mid,))
                     result={"ok":True,"id":mid,"deleted":True}
                 elif path=="/v1/edit" and method=="POST":
                     require(allow("edit:"+str(uid),40,60),429,"Muitas solicitações")
                     mid=integer(data.get("id"),1)
                     body=data.get("body")
+                    e2ee_raw=data.get("e2ee")
                     require(isinstance(body,str),400,"Dados inválidos")
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
-                    msg=c.execute("""SELECT m.id,m.sender,m.body,m.created,
+                    msg=c.execute("""SELECT m.id,m.sender,m.target,m.body,m.created,
                         (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
                         EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted,
+                        EXISTS(SELECT 1 FROM e2ee_messages em2 WHERE em2.mid=m.id) AS is_e2ee,
                         em.edited_at
                         FROM messages m LEFT JOIN edited_messages em ON em.mid=m.id
                         WHERE m.id=? AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts r WHERE r.mid=m.id AND r.uid=?))""",(mid,uid,uid)).fetchone()
@@ -1087,28 +1295,47 @@ class Handler(BaseHTTPRequestHandler):
                     require(msg["sender"]==uid,403,"Você só pode editar suas próprias mensagens")
                     require(not msg["deleted"],409,"Mensagem apagada")
                     require(msg["media_kind"]!="audio",400,"Mensagens de voz não podem ser editadas")
-                    cleaned=body.strip()
-                    require(len(cleaned)<=4000,400,"Limite de 4000 caracteres")
-                    if msg["media_kind"] is None:
-                        require(len(cleaned)>=1,400,"A mensagem não pode ficar vazia")
-                        new_body=cleaned
-                    else:
-                        new_body=cleaned or "📷 Imagem"
                     ts=now()
                     require(ts-msg["created"]<=EDIT_WINDOW_SECONDS,409,"Prazo de 15 minutos para edição expirado")
                     old_body=dec_text(msg["body"],"messages","body",mid)
-                    if new_body!=old_body:
+                    is_e2ee_msg=bool(msg["is_e2ee"]) or old_body.startswith(E2EE_PREFIX)
+                    if is_e2ee_msg:
+                        require(e2ee_raw is not None,400,"Mensagem criptografada exige novo envelope E2EE")
+                        require(len(body)<=E2EE_BODY_MAX_CHARS and E2EE_BODY_RE.fullmatch(body) is not None,400,"Corpo E2EE inválido")
+                        if msg["target"]==0:
+                            allowed_uids={r[0] for r in c.execute("SELECT id FROM accounts WHERE id NOT IN (SELECT uid FROM disabled_accounts)")}
+                        else:
+                            allowed_uids={uid,msg["target"]}
+                        e2ee_ver,e2ee_epk,e2ee_envs=parse_e2ee_payload(c,e2ee_raw,allowed_uids)
+                        new_body=body
                         c.execute("UPDATE messages SET body=? WHERE id=?",(enc_text(new_body,"messages","body",mid),mid))
+                        save_e2ee_message(c,mid,e2ee_ver,e2ee_epk,e2ee_envs)
                         c.execute("INSERT INTO edited_messages(mid,edited_at) VALUES(?,?) ON CONFLICT(mid) DO UPDATE SET edited_at=excluded.edited_at",(mid,ts))
                         edited_at=ts
+                        e2ee_out=e2ee_for_messages(c,[mid],cur_digest).get(mid)
+                        result={"ok":True,"id":mid,"body":new_body,"edited_at":edited_at,"e2ee":e2ee_out}
                     else:
-                        edited_at=msg["edited_at"]
-                    result={"ok":True,"id":mid,"body":new_body,"edited_at":edited_at}
+                        require(e2ee_raw is None and not body.startswith(E2EE_PREFIX),400,"Envelope E2EE inválido")
+                        cleaned=body.strip()
+                        require(len(cleaned)<=4000,400,"Limite de 4000 caracteres")
+                        if msg["media_kind"] is None:
+                            require(len(cleaned)>=1,400,"A mensagem não pode ficar vazia")
+                            new_body=cleaned
+                        else:
+                            new_body=cleaned or "📷 Imagem"
+                        if new_body!=old_body:
+                            c.execute("UPDATE messages SET body=? WHERE id=?",(enc_text(new_body,"messages","body",mid),mid))
+                            c.execute("INSERT INTO edited_messages(mid,edited_at) VALUES(?,?) ON CONFLICT(mid) DO UPDATE SET edited_at=excluded.edited_at",(mid,ts))
+                            edited_at=ts
+                        else:
+                            edited_at=msg["edited_at"]
+                        result={"ok":True,"id":mid,"body":new_body,"edited_at":edited_at}
                 elif path=="/v1/forward" and method=="POST":
                     require(allow("send:"+str(uid),40,60),429,"Muitas mensagens")
                     source_id=integer(data.get("source_id"),1)
                     target=integer(data.get("target"))
                     client=data.get("client_id")
+                    e2ee_raw=data.get("e2ee")
                     require(target!=uid and isinstance(client,str) and 8<=len(client)<=64)
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
@@ -1119,7 +1346,8 @@ class Handler(BaseHTTPRequestHandler):
                         require(previous["source_mid"] is not None and previous["source_mid"]==source_id and previous["target"]==target and previous["reply"] is None and previous["important"]==0,409,"Identificador de envio já utilizado")
                         return self.send_json(200,{"id":previous["id"]})
                     src=c.execute("""SELECT m.id,m.body,a.kind,a.content,
-                        EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
+                        EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted,
+                        EXISTS(SELECT 1 FROM e2ee_messages em2 WHERE em2.mid=m.id) AS is_e2ee
                         FROM messages m LEFT JOIN attachments a ON a.mid=m.id
                         WHERE m.id=? AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts r WHERE r.mid=m.id AND r.uid=?))""",(source_id,uid,uid)).fetchone()
                     require(src is not None,404,"Mensagem indisponível")
@@ -1127,14 +1355,36 @@ class Handler(BaseHTTPRequestHandler):
                     recipients=[r[0] for r in c.execute("SELECT id FROM accounts WHERE id!=? AND (?=0 OR id=?) AND id NOT IN (SELECT uid FROM disabled_accounts)",(uid,target,target))]
                     require(bool(recipients),404,"Nenhum destinatário")
                     src_body=dec_text(src["body"],"messages","body",source_id)
-                    src_content=dec_blob(src["content"],"attachments","content",source_id) if src["kind"] is not None else None
-                    new_mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,0,NULL,?,?)",(uid,target,"",now(),client)).lastrowid
-                    c.execute("UPDATE messages SET body=? WHERE id=?",(enc_text(src_body,"messages","body",new_mid),new_mid))
-                    if src["kind"] is not None:
-                        enc_content=enc_blob(src_content,"attachments","content",new_mid)
-                        used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
-                        require(used+len(enc_content)<=128*1048576,413,"Armazenamento de mídias cheio")
-                        c.execute("INSERT INTO attachments VALUES(?,?,?)",(new_mid,src["kind"],enc_content))
+                    src_is_e2ee=bool(src["is_e2ee"]) or src_body.startswith(E2EE_PREFIX)
+                    if src_is_e2ee and e2ee_raw is None:
+                        raise Problem(400,"Mensagem criptografada exige novo envelope E2EE para encaminhamento")
+                    if e2ee_raw is not None:
+                        fwd_body=data.get("body")
+                        require(isinstance(fwd_body,str) and len(fwd_body)<=E2EE_BODY_MAX_CHARS and E2EE_BODY_RE.fullmatch(fwd_body) is not None,400,"Corpo E2EE inválido")
+                        e2ee_ver,e2ee_epk,e2ee_envs=parse_e2ee_payload(c,e2ee_raw,{uid,*recipients})
+                        fwd_content=None
+                        if src["kind"] is not None:
+                            require(isinstance(data.get("media"),str),400,"Mídia E2EE obrigatória para encaminhamento")
+                            try: fwd_content=base64.b64decode(data["media"],validate=True)
+                            except (ValueError,binascii.Error): raise Problem(400,"Mídia inválida")
+                            require(E2EE_MEDIA_MIN_BYTES<=len(fwd_content)<=E2EE_MEDIA_MAX_BYTES and fwd_content.startswith(E2EE_MEDIA_MAGIC),400,"Formato de mídia E2EE inválido")
+                        new_mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,0,NULL,?,?)",(uid,target,"",now(),client)).lastrowid
+                        c.execute("UPDATE messages SET body=? WHERE id=?",(enc_text(fwd_body,"messages","body",new_mid),new_mid))
+                        save_e2ee_message(c,new_mid,e2ee_ver,e2ee_epk,e2ee_envs)
+                        if src["kind"] is not None:
+                            enc_content=enc_blob(fwd_content,"attachments","content",new_mid)
+                            used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
+                            require(used+len(enc_content)<=128*1048576,413,"Armazenamento de mídias cheio")
+                            c.execute("INSERT INTO attachments VALUES(?,?,?)",(new_mid,src["kind"],enc_content))
+                    else:
+                        src_content=dec_blob(src["content"],"attachments","content",source_id) if src["kind"] is not None else None
+                        new_mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,0,NULL,?,?)",(uid,target,"",now(),client)).lastrowid
+                        c.execute("UPDATE messages SET body=? WHERE id=?",(enc_text(src_body,"messages","body",new_mid),new_mid))
+                        if src["kind"] is not None:
+                            enc_content=enc_blob(src_content,"attachments","content",new_mid)
+                            used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
+                            require(used+len(enc_content)<=128*1048576,413,"Armazenamento de mídias cheio")
+                            c.execute("INSERT INTO attachments VALUES(?,?,?)",(new_mid,src["kind"],enc_content))
                     c.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)",[(new_mid,r) for r in recipients])
                     c.execute("INSERT INTO forwarded_messages(mid,source_mid) VALUES(?,?)",(new_mid,source_id))
                     result={"id":new_mid}
@@ -1154,7 +1404,7 @@ class Handler(BaseHTTPRequestHandler):
                         ca,cb=min(msg["sender"],msg["target"]),max(msg["sender"],msg["target"])
                         caller_target=msg["target"] if msg["sender"]==uid else msg["sender"]
                     c.execute("INSERT INTO pinned_messages(chat_a,chat_b,mid,pinned_by,pinned_at) VALUES(?,?,?,?,?) ON CONFLICT(chat_a,chat_b) DO UPDATE SET mid=excluded.mid,pinned_by=excluded.pinned_by,pinned_at=excluded.pinned_at",(ca,cb,mid,uid,now()))
-                    result={"ok":True,"pinned":pinned_for_chat(c,uid,caller_target)}
+                    result={"ok":True,"pinned":pinned_for_chat(c,uid,caller_target,session_digest=cur_digest)}
                 elif path=="/v1/unpin" and method=="POST":
                     require(allow("pin:"+str(uid),40,60),429,"Muitas solicitações")
                     target=integer(data.get("target"))
@@ -1175,7 +1425,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         require(not pm["deleted"] and pm["accessible"],404,"Nenhuma mensagem fixada")
                         if expected_mid is not None and pm["mid"]!=expected_mid:
-                            result={"ok":True,"pinned":pinned_for_chat(c,uid,target)}
+                            result={"ok":True,"pinned":pinned_for_chat(c,uid,target,session_digest=cur_digest)}
                         else:
                             c.execute("DELETE FROM pinned_messages WHERE chat_a=? AND chat_b=?",(ca,cb))
                             result={"ok":True,"pinned":None}
@@ -1199,31 +1449,47 @@ class Handler(BaseHTTPRequestHandler):
                     client=data.get("client_id")
                     reply=data.get("reply")
                     quick=data.get("quick_reply",False)
+                    e2ee_raw=data.get("e2ee")
                     require(type(quick) is bool)
                     kind=data.get("media_kind")
                     attachment=None
-                    if kind is not None:
-                        require(kind in ("image","audio") and isinstance(data.get("media"),str))
-                        try: attachment=base64.b64decode(data["media"],validate=True)
-                        except (ValueError,binascii.Error): raise Problem(400,"Mídia inválida")
-                        require(0<len(attachment)<=1048576,413,"Mídia excede 1 MB")
-                        require((kind=="image" and attachment.startswith(b"\xff\xd8\xff") and attachment.endswith(b"\xff\xd9")) or (kind=="audio" and len(attachment)>12 and attachment[4:8]==b"ftyp"),400,"Formato de mídia inválido")
-                        if kind=="image":
-                            if "caption" in data:
-                                caption=data["caption"]
-                                require(isinstance(caption,str) and len(caption.strip())<=4000,400,"Legenda inválida")
-                                body=caption.strip() or "📷 Imagem"
-                            else:
-                                if body is None or (isinstance(body,str) and body.strip() in ("","mídia","📷 Imagem")):
-                                    body="📷 Imagem"
+                    is_e2ee=e2ee_raw is not None
+                    if is_e2ee:
+                        require(isinstance(body,str) and len(body)<=E2EE_BODY_MAX_CHARS and E2EE_BODY_RE.fullmatch(body) is not None,400,"Corpo E2EE inválido")
+                        if kind is not None:
+                            require(kind in ("image","audio") and isinstance(data.get("media"),str))
+                            try: attachment=base64.b64decode(data["media"],validate=True)
+                            except (ValueError,binascii.Error): raise Problem(400,"Mídia inválida")
+                            require(E2EE_MEDIA_MIN_BYTES<=len(attachment)<=E2EE_MEDIA_MAX_BYTES,413 if len(attachment)>E2EE_MEDIA_MAX_BYTES else 400,"Mídia E2EE inválida")
+                            require(attachment.startswith(E2EE_MEDIA_MAGIC),400,"Formato de mídia E2EE inválido")
+                        body_to_store=body
+                    else:
+                        require(not (isinstance(body,str) and body.startswith(E2EE_PREFIX)),400,"Corpo E2EE requer envelope válido")
+                        if kind is not None:
+                            require(kind in ("image","audio") and isinstance(data.get("media"),str))
+                            try: attachment=base64.b64decode(data["media"],validate=True)
+                            except (ValueError,binascii.Error): raise Problem(400,"Mídia inválida")
+                            require(0<len(attachment)<=1048576,413,"Mídia excede 1 MB")
+                            require((kind=="image" and attachment.startswith(b"\xff\xd8\xff") and attachment.endswith(b"\xff\xd9")) or (kind=="audio" and len(attachment)>12 and attachment[4:8]==b"ftyp"),400,"Formato de mídia inválido")
+                            if kind=="image":
+                                if "caption" in data:
+                                    caption=data["caption"]
+                                    require(isinstance(caption,str) and len(caption.strip())<=4000,400,"Legenda inválida")
+                                    body=caption.strip() or "📷 Imagem"
                                 else:
-                                    require(isinstance(body,str) and len(body.strip())<=4000,400,"Legenda inválida")
-                                    body=body.strip()
-                        else:
-                            if "caption" in data and data["caption"] is not None:
-                                require(isinstance(data["caption"],str) and not data["caption"].strip(),400,"Áudio não aceita legenda")
-                            body="🎤 Mensagem de voz"
-                    require(target!=uid and isinstance(body,str) and 1<=len(body.strip())<=4000 and type(important) is bool and isinstance(client,str) and 8<=len(client)<=64)
+                                    if body is None or (isinstance(body,str) and body.strip() in ("","mídia","📷 Imagem")):
+                                        body="📷 Imagem"
+                                    else:
+                                        require(isinstance(body,str) and len(body.strip())<=4000,400,"Legenda inválida")
+                                        body=body.strip()
+                            else:
+                                if "caption" in data and data["caption"] is not None:
+                                    require(isinstance(data["caption"],str) and not data["caption"].strip(),400,"Áudio não aceita legenda")
+                                body="🎤 Mensagem de voz"
+                        require(isinstance(body,str) and 1<=len(body.strip())<=4000)
+                        require(not body.strip().startswith(E2EE_PREFIX),400,"Corpo E2EE requer envelope válido")
+                        body_to_store=body.strip()
+                    require(target!=uid and type(important) is bool and isinstance(client,str) and 8<=len(client)<=64)
                     if reply is not None: integer(reply,1)
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
@@ -1239,10 +1505,11 @@ class Handler(BaseHTTPRequestHandler):
                         prev_body=dec_text(previous["body"],"messages","body",previous["id"])
                         prev_content=dec_blob(previous["content"],"attachments","content",previous["id"]) if previous["content"] is not None else None
                         require((previous["target"],prev_body,previous["important"],previous["reply"],previous["kind"],prev_content)==
-                                (target,body.strip(),int(important),reply,kind,attachment),409,"Identificador de envio já utilizado")
+                                (target,body_to_store,int(important),reply,kind,attachment),409,"Identificador de envio já utilizado")
                         return self.send_json(200,{"id":previous["id"]})
                     recipients=[r[0] for r in c.execute("SELECT id FROM accounts WHERE id!=? AND (?=0 OR id=?) AND id NOT IN (SELECT uid FROM disabled_accounts)",(uid,target,target))]
                     require(bool(recipients),404,"Nenhum destinatário")
+                    e2ee_parsed=parse_e2ee_payload(c,e2ee_raw,{uid,*recipients}) if is_e2ee else None
                     parent=None
                     same_chat=False
                     if reply is not None:
@@ -1263,10 +1530,12 @@ class Handler(BaseHTTPRequestHandler):
                         require(parent is not None and (parent["sender"]==uid or parent["receipt_uid"] is not None) and (same_chat or private_from_group),403,"Resposta inválida")
                         require(not parent["deleted"],409,"A mensagem citada foi apagada")
                     if quick:
-                        require(same_chat and reply is not None and parent["sender"]!=uid and parent["receipt_uid"] is not None and parent["important"]==1 and not important and kind is None and body.strip() in ("Estou bem 👍","OK 👍","Já vou","Estou ocupado"),400,"Resposta rápida inválida")
+                        require(same_chat and reply is not None and parent["sender"]!=uid and parent["receipt_uid"] is not None and parent["important"]==1 and not important and kind is None and (is_e2ee or body_to_store in ("Estou bem 👍","OK 👍","Já vou","Estou ocupado")),400,"Resposta rápida inválida")
                     if quick: require(parent["replied"]==0,409,"Este pedido já foi respondido")
                     mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,?,?,?,?)",(uid,target,"",int(important),reply,now(),client)).lastrowid
-                    c.execute("UPDATE messages SET body=? WHERE id=?",(enc_text(body.strip(),"messages","body",mid),mid))
+                    c.execute("UPDATE messages SET body=? WHERE id=?",(enc_text(body_to_store,"messages","body",mid),mid))
+                    if e2ee_parsed is not None:
+                        save_e2ee_message(c,mid,*e2ee_parsed)
                     if attachment is not None:
                         enc_content=enc_blob(attachment,"attachments","content",mid)
                         used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]

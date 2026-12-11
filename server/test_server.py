@@ -1306,8 +1306,8 @@ class FamilyChatTest(unittest.TestCase):
         self.assertTrue(me.get("encryption_at_rest"))
         st, ver = self.call("/v1/version")
         self.assertEqual(st, 200)
-        self.assertEqual(ver["version"], "1.7.0")
-        self.assertEqual(ver["version_code"], 170)
+        self.assertEqual(ver["version"], "1.8.0")
+        self.assertEqual(ver["version_code"], 180)
         self.assertNotIn("encryption_at_rest", ver)
         self.assertNotIn("key_id", ver)
 
@@ -1580,5 +1580,345 @@ class FamilyChatTest(unittest.TestCase):
         os.environ["FAMILYCHAT_REQUIRE_VAULT"] = "1"
         with self.assertRaises(vault_mod.VaultKeyMissingError):
             server.init()
+
+    def test_v180_e2ee_keys_messages_media_edit_forward_pin_delete_search_and_zero_plaintext(self):
+        import base64
+        import hashlib
+        import hmac as py_hmac
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from backup import verified_backup
+
+        # Ativa também o Cofre Nível 2 para provar que mesmo decifrando Nível 2 o servidor não vê claro
+        key_path, _ = self._write_key_file("v180_master.key", mode=0o600)
+        os.environ["FAMILYCHAT_MASTER_KEY_FILE"] = str(key_path)
+        server.init()
+        self.assertIsNotNone(server.VAULT)
+
+        def b64u_enc(raw):
+            return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+        def b64u_dec(s):
+            return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+        def gen_dev():
+            priv = ec.generate_private_key(ec.SECP256R1())
+            spki = priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            return priv, spki, b64u_enc(spki), hashlib.sha256(spki).hexdigest()[:32]
+
+        def hkdf32(ikm, salt, info):
+            prk = py_hmac.new(salt, ikm, hashlib.sha256).digest()
+            return py_hmac.new(prk, info + b"\x01", hashlib.sha256).digest()
+
+        def e2ee_encrypt(sender_uid, target, cid, media_kind, text, media_bytes, devices):
+            dek = os.urandom(32)
+            msg_iv = os.urandom(12)
+            if media_kind == "image":
+                payload = {"v": 1, "t": "image", "b": text, "m": "image/jpeg"}
+            elif media_kind == "audio":
+                payload = {"v": 1, "t": "audio", "b": "", "m": "audio/mp4"}
+            else:
+                payload = {"v": 1, "t": "text", "b": text}
+            aad_kind = media_kind or "text"
+            msg_aad = f"fc-e2ee-v1|msg|{sender_uid}|{target}|{cid}|{aad_kind}".encode("utf-8")
+            ct = AESGCM(dek).encrypt(msg_iv, json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"), msg_aad)
+            body = "e2ee1:" + b64u_enc(msg_iv) + "." + b64u_enc(ct)
+            media_b64 = None
+            if media_kind and media_bytes is not None:
+                m_iv = os.urandom(12)
+                m_aad = f"fc-e2ee-v1|media|{sender_uid}|{target}|{cid}|{media_kind}".encode("utf-8")
+                m_ct = AESGCM(dek).encrypt(m_iv, media_bytes, m_aad)
+                media_b64 = base64.b64encode(b"E2E1" + m_iv + m_ct).decode("ascii")
+            epk_priv = ec.generate_private_key(ec.SECP256R1())
+            epk_spki = epk_priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            envs = {}
+            for d in devices:
+                peer_spki = b64u_dec(d["pub_spki"])
+                peer_pub = serialization.load_der_public_key(peer_spki)
+                shared = epk_priv.exchange(ec.ECDH(), peer_pub)
+                salt = hashlib.sha256(epk_spki + peer_spki).digest()
+                kek = hkdf32(shared, salt, f"fc-e2ee-v1|wrap|{d['kid']}".encode("utf-8"))
+                w_iv = os.urandom(12)
+                w_aad = f"fc-e2ee-v1|dek|{sender_uid}|{target}|{cid}|{d['kid']}".encode("utf-8")
+                w_ct = AESGCM(kek).encrypt(w_iv, dek, w_aad)
+                envs[str(d["sid"])] = {"kid": d["kid"], "w": b64u_enc(w_iv + w_ct)}
+            return body, {"v": 1, "epk": b64u_enc(epk_spki), "envelopes": envs}, media_b64
+
+        def e2ee_decrypt(priv, spki, kid, sender_uid, target, cid, media_kind, body, e2ee_info):
+            epk_spki = b64u_dec(e2ee_info["epk"])
+            shared = priv.exchange(ec.ECDH(), serialization.load_der_public_key(epk_spki))
+            kek = hkdf32(shared, hashlib.sha256(epk_spki + spki).digest(), f"fc-e2ee-v1|wrap|{kid}".encode("utf-8"))
+            w_raw = b64u_dec(e2ee_info["w"])
+            dek = AESGCM(kek).decrypt(w_raw[:12], w_raw[12:], f"fc-e2ee-v1|dek|{sender_uid}|{target}|{cid}|{kid}".encode("utf-8"))
+            iv_s, ct_s = body[6:].split(".", 1)
+            pt = AESGCM(dek).decrypt(b64u_dec(iv_s), b64u_dec(ct_s), f"fc-e2ee-v1|msg|{sender_uid}|{target}|{cid}|{media_kind or 'text'}".encode("utf-8"))
+            return json.loads(pt.decode("utf-8")), dek
+
+        a, ta = self.account("e2ee-a@example.com", "Ana")
+        b, tb = self.account("e2ee-b@example.com", "Bruno")
+
+        # /v1/me retorna sid, e2ee_supported=True, has_device_key=False inicialmente
+        st, me_a = self.call("/v1/me", token=ta)
+        self.assertEqual(st, 200)
+        self.assertTrue(me_a["e2ee_supported"])
+        self.assertFalse(me_a["has_device_key"])
+        self.assertIsNone(me_a["kid"])
+        self.assertGreater(me_a["sid"], 0)
+
+        # Publicar chave inválida -> 400
+        self.assertEqual(self.call("/v1/keys/publish", {"pub_spki": "invalida"}, ta)[0], 400)
+        self.assertEqual(self.call("/v1/keys/publish", {"pub_spki": "A" * 122}, ta)[0], 400)
+
+        # Publicar chaves válidas de Ana e Bruno
+        priv_a, spki_a, pub_a, kid_a = gen_dev()
+        priv_b, spki_b, pub_b, kid_b = gen_dev()
+        st, pa = self.call("/v1/keys/publish", {"pub_spki": pub_a}, ta)
+        self.assertEqual(st, 200)
+        self.assertEqual(pa["kid"], kid_a)
+
+        # Antes de Bruno publicar, GET /v1/keys lista Bruno em unencrypted_members
+        st, keys_before = self.call(f"/v1/keys?target={b}", token=ta)
+        self.assertEqual(st, 200)
+        self.assertEqual([u["uid"] for u in keys_before["unencrypted_members"]], [b])
+
+        st, pb = self.call("/v1/keys/publish", {"pub_spki": pub_b}, tb)
+        self.assertEqual(st, 200)
+        self.assertEqual(pb["kid"], kid_b)
+
+        # /v1/sessions mostra has_e2ee=True e kid
+        st, sess_a = self.call("/v1/sessions", token=ta)
+        self.assertEqual(st, 200)
+        self.assertTrue(sess_a["sessions"][0]["has_e2ee"])
+        self.assertEqual(sess_a["sessions"][0]["kid"], kid_a)
+
+        # Agora GET /v1/keys tem 0 unencrypted_members e 2 devices
+        st, keys_ab = self.call(f"/v1/keys?target={b}", token=ta)
+        self.assertEqual(st, 200)
+        self.assertEqual(keys_ab["unencrypted_members"], [])
+        self.assertEqual(len(keys_ab["devices"]), 2)
+
+        # Bloqueio: body começando com e2ee1: sem objeto e2ee -> 400
+        self.assertEqual(self.call("/v1/send", {"target": b, "body": "e2ee1:forjado", "client_id": "bad-e2ee-0001"}, ta)[0], 400)
+
+        # Envio E2EE de texto + pedido importante
+        secret_text = "SegredoPontaAPonta-XYZ-9988"
+        cid1 = "e2ee-cid-0001"
+        body1, e2ee1, _ = e2ee_encrypt(a, b, cid1, None, secret_text, None, keys_ab["devices"])
+        st, s1 = self.call("/v1/send", {"target": b, "body": body1, "important": True, "client_id": cid1, "e2ee": e2ee1}, ta)
+        self.assertEqual(st, 200)
+        mid1 = s1["id"]
+
+        # Envio E2EE de imagem com legenda
+        secret_caption = "LegendaSecretaFoto-7744"
+        secret_jpg = b"\xff\xd8\xff\xe0SECRETJPEGPIXELS9999\xff\xd9"
+        cid2 = "e2ee-cid-0002"
+        body2, e2ee2, media2_b64 = e2ee_encrypt(a, b, cid2, "image", secret_caption, secret_jpg, keys_ab["devices"])
+        st, s2 = self.call("/v1/send", {"target": b, "body": body2, "media_kind": "image", "media": media2_b64, "client_id": cid2, "e2ee": e2ee2}, ta)
+        self.assertEqual(st, 200)
+        mid2 = s2["id"]
+
+        # Bruno lê /v1/history, /v1/conversations, /v1/pending-replies, /v1/reply-requests, /v1/events e /v1/media
+        st, hist_b = self.call("/v1/history", {"target": a}, tb)
+        self.assertEqual(st, 200)
+        m1_b = next(m for m in hist_b["messages"] if m["id"] == mid1)
+        dec1, _ = e2ee_decrypt(priv_b, spki_b, kid_b, a, b, cid1, None, m1_b["body"], m1_b["e2ee"])
+        self.assertEqual(dec1["b"], secret_text)
+
+        st, med_b = self.call("/v1/media", {"id": mid2}, tb)
+        self.assertEqual(st, 200)
+        self.assertEqual(med_b["client_id"], cid2)
+        self.assertIn("e2ee", med_b)
+        m2_b = next(m for m in hist_b["messages"] if m["id"] == mid2)
+        dec2, dek2 = e2ee_decrypt(priv_b, spki_b, kid_b, a, b, cid2, "image", m2_b["body"], m2_b["e2ee"])
+        self.assertEqual(dec2["b"], secret_caption)
+        raw_env = base64.b64decode(med_b["data"])
+        self.assertTrue(raw_env.startswith(b"E2E1"))
+        plain_jpg = AESGCM(dek2).decrypt(raw_env[4:16], raw_env[16:], f"fc-e2ee-v1|media|{a}|{b}|{cid2}|image".encode("utf-8"))
+        self.assertEqual(plain_jpg, secret_jpg)
+
+        # /v1/pending-replies, /v1/reply-requests, /v1/events e /v1/conversations incluem client_id e e2ee
+        st, pend = self.call("/v1/pending-replies", token=tb)
+        self.assertEqual(st, 200)
+        self.assertEqual(pend["pending"][0]["client_id"], cid1)
+        self.assertIn("e2ee", pend["pending"][0])
+        st, reqs = self.call("/v1/reply-requests", token=tb)
+        self.assertEqual(st, 200)
+        self.assertIn("e2ee", reqs["received"][0])
+        st, convs = self.call("/v1/conversations", token=tb)
+        self.assertEqual(st, 200)
+        conv_a = next(x for x in convs["conversations"] if x["id"] == a)
+        self.assertIn("e2ee", conv_a["last"])
+        st, evs = self.call("/v1/events?after=0", token=tb)
+        self.assertEqual(st, 200)
+        self.assertTrue(any(e["id"] == mid1 and "e2ee" in e for e in evs["events"]))
+
+        # Citação de mensagem E2EE não trunca ciphertext e inclui reply_e2ee
+        cid_rep = "e2ee-cid-rep1"
+        body_rep, e2ee_rep, _ = e2ee_encrypt(b, a, cid_rep, None, "Respondendo segredo", None, keys_ab["devices"])
+        st, s_rep = self.call("/v1/send", {"target": a, "body": body_rep, "reply": mid1, "client_id": cid_rep, "e2ee": e2ee_rep}, tb)
+        self.assertEqual(st, 200)
+        st, hist_rep = self.call("/v1/history", {"target": b}, ta)
+        rep_row = next(m for m in hist_rep["messages"] if m["id"] == s_rep["id"])
+        self.assertEqual(rep_row["reply_preview"], body1)
+        self.assertIn("reply_e2ee", rep_row)
+
+        # Pin de mensagem E2EE retorna preview fallback seguro + e2ee
+        st, pin_res = self.call("/v1/pin", {"id": mid1}, ta)
+        self.assertEqual(st, 200)
+        self.assertEqual(pin_res["pinned"]["preview"], "🔒 Mensagem criptografada")
+        self.assertIn("e2ee", pin_res["pinned"])
+
+        # Edit E2EE: sem e2ee -> 400; com e2ee -> 200
+        self.assertEqual(self.call("/v1/edit", {"id": mid1, "body": "tentativa em claro"}, ta)[0], 400)
+        edited_text = "SegredoEditado-5566"
+        body1_ed, e2ee1_ed, _ = e2ee_encrypt(a, b, cid1, None, edited_text, None, keys_ab["devices"])
+        st, ed_res = self.call("/v1/edit", {"id": mid1, "body": body1_ed, "e2ee": e2ee1_ed}, ta)
+        self.assertEqual(st, 200)
+        dec_ed, _ = e2ee_decrypt(priv_a, spki_a, kid_a, a, b, cid1, None, ed_res["body"], ed_res["e2ee"])
+        self.assertEqual(dec_ed["b"], edited_text)
+
+        # Forward E2EE: sem e2ee -> 400; com e2ee -> 200
+        self.assertEqual(self.call("/v1/forward", {"source_id": mid1, "target": 0, "client_id": "e2ee-fwd-bad1"}, ta)[0], 400)
+        cid_fwd = "e2ee-fwd-ok01"
+        body_fwd, e2ee_fwd, _ = e2ee_encrypt(a, 0, cid_fwd, None, edited_text, None, keys_ab["devices"])
+        st, fwd_res = self.call("/v1/forward", {"source_id": mid1, "target": 0, "client_id": cid_fwd, "body": body_fwd, "e2ee": e2ee_fwd}, ta)
+        self.assertEqual(st, 200)
+        self.assertGreater(fwd_res["id"], 0)
+
+        # /v1/search ignora mensagens e2ee1: (nem busca por "e2ee1" nem por texto secreto retorna)
+        st, srch1 = self.call("/v1/search", {"target": b, "query": "e2ee1"}, ta)
+        self.assertEqual(st, 200)
+        self.assertEqual(srch1["messages"], [])
+        st, srch2 = self.call("/v1/search", {"target": b, "query": "SegredoEditado"}, ta)
+        self.assertEqual(st, 200)
+        self.assertEqual(srch2["messages"], [])
+
+        # Prova zero-plaintext no SQLite cru E mesmo após decifrar a camada Nível 2 (cofre)
+        with server.db() as conn:
+            for row in conn.execute("SELECT id,body FROM messages").fetchall():
+                raw_b = row["body"]
+                self.assertNotIn("Segredo", raw_b)
+                dec_l2 = server.dec_text(raw_b, "messages", "body", row["id"])
+                self.assertNotIn("Segredo", dec_l2)
+                self.assertNotIn("LegendaSecretaFoto", dec_l2)
+            for row in conn.execute("SELECT mid,content FROM attachments").fetchall():
+                self.assertNotIn(b"SECRETJPEGPIXELS", row["content"])
+                dec_blob_l2 = server.dec_blob(row["content"], "attachments", "content", row["mid"])
+                self.assertNotIn(b"SECRETJPEGPIXELS", dec_blob_l2)
+
+        # Delete limpa e2ee_messages e e2ee_envelopes
+        self.assertEqual(self.call("/v1/delete", {"id": mid1}, ta)[0], 200)
+        with server.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM e2ee_messages WHERE mid=?", (mid1,)).fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM e2ee_envelopes WHERE mid=?", (mid1,)).fetchone()[0], 0)
+
+        # Nova sessão sem envelope recebe missing_key=True; revogar sessão apaga device_keys e envelopes em cascata
+        _, tb2 = self.call("/v1/login", {"email": "e2ee-b@example.com", "password": "test-password-123"}, None)
+        st, hist_b2 = self.call("/v1/history", {"target": a}, tb2["token"])
+        self.assertEqual(st, 200)
+        m2_b2 = next(m for m in hist_b2["messages"] if m["id"] == mid2)
+        self.assertTrue(m2_b2["e2ee"].get("missing_key"))
+
+        self.assertEqual(self.call("/v1/logout", {}, tb)[0], 200)
+        with server.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM device_keys WHERE session=?", (server.digest(tb),)).fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM e2ee_envelopes WHERE session=?", (server.digest(tb),)).fetchone()[0], 0)
+
+        # Backup verificado íntegro com as 3 novas tabelas satélites
+        bdir = Path(self.tmp.name) / "backups_v180"
+        snap = verified_backup(server.DB, bdir, encrypt=False)
+        self.assertTrue(snap.is_file())
+
+    def test_v180_e2ee_rejects_envelope_for_outsider_in_private_chat(self):
+        import base64
+        import hashlib
+        import hmac as py_hmac
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        def b64u_enc(raw):
+            return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+        def b64u_dec(s):
+            return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+        def gen_dev():
+            priv = ec.generate_private_key(ec.SECP256R1())
+            spki = priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            return b64u_enc(spki), hashlib.sha256(spki).hexdigest()[:32]
+
+        def hkdf32(ikm, salt, info):
+            prk = py_hmac.new(salt, ikm, hashlib.sha256).digest()
+            return py_hmac.new(prk, info + b"\x01", hashlib.sha256).digest()
+
+        def build_e2ee(sender_uid, target, cid, text, devices):
+            dek = os.urandom(32)
+            msg_iv = os.urandom(12)
+            payload = {"v": 1, "t": "text", "b": text}
+            msg_aad = f"fc-e2ee-v1|msg|{sender_uid}|{target}|{cid}|text".encode("utf-8")
+            ct = AESGCM(dek).encrypt(msg_iv, json.dumps(payload, separators=(",", ":")).encode("utf-8"), msg_aad)
+            body = "e2ee1:" + b64u_enc(msg_iv) + "." + b64u_enc(ct)
+            epk_priv = ec.generate_private_key(ec.SECP256R1())
+            epk_spki = epk_priv.public_key().public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+            envs = {}
+            for d in devices:
+                peer_spki = b64u_dec(d["pub_spki"])
+                shared = epk_priv.exchange(ec.ECDH(), serialization.load_der_public_key(peer_spki))
+                salt = hashlib.sha256(epk_spki + peer_spki).digest()
+                kek = hkdf32(shared, salt, f"fc-e2ee-v1|wrap|{d['kid']}".encode("utf-8"))
+                w_iv = os.urandom(12)
+                w_aad = f"fc-e2ee-v1|dek|{sender_uid}|{target}|{cid}|{d['kid']}".encode("utf-8")
+                w_ct = AESGCM(kek).encrypt(w_iv, dek, w_aad)
+                envs[str(d["sid"])] = {"kid": d["kid"], "w": b64u_enc(w_iv + w_ct)}
+            return body, {"v": 1, "epk": b64u_enc(epk_spki), "envelopes": envs}
+
+        a, ta = self.account("outsider-a@example.com", "Ana")
+        b, tb = self.account("outsider-b@example.com", "Bruno")
+        c_uid, tc = self.account("outsider-c@example.com", "Carlos")
+
+        for tok in (ta, tb, tc):
+            spki_b64, _ = gen_dev()
+            st, _ = self.call("/v1/keys/publish", {"pub_spki": spki_b64}, tok)
+            self.assertEqual(st, 200)
+
+        st, keys_ab = self.call(f"/v1/keys?target={b}", None, ta)
+        self.assertEqual(st, 200)
+        st, keys_all = self.call("/v1/keys?target=0", None, ta)
+        self.assertEqual(st, 200)
+        dev_c = next(d for d in keys_all["devices"] if d["uid"] == c_uid)
+
+        # 1. /v1/send em conversa privada A<->B contendo envelope para sid de C -> HTTP 400 e nada persistido
+        bad_cid = "e2ee-outsider-send-1"
+        body_bad, e2ee_bad = build_e2ee(a, b, bad_cid, "Segredo vazado", [*keys_ab["devices"], dev_c])
+        st, _ = self.call("/v1/send", {"target": b, "body": body_bad, "client_id": bad_cid, "e2ee": e2ee_bad}, ta)
+        self.assertEqual(st, 400)
+        with server.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages WHERE client_id=?", (bad_cid,)).fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM e2ee_envelopes WHERE session=?", (server.digest(tc),)).fetchone()[0], 0)
+
+        # Envio legítimo A<->B (sem C) -> HTTP 200
+        ok_cid = "e2ee-outsider-ok-001"
+        body_ok, e2ee_ok = build_e2ee(a, b, ok_cid, "Segredo legitimo", keys_ab["devices"])
+        st, sent = self.call("/v1/send", {"target": b, "body": body_ok, "client_id": ok_cid, "e2ee": e2ee_ok}, ta)
+        self.assertEqual(st, 200)
+        mid = sent["id"]
+
+        # 2. /v1/edit da mensagem privada A<->B tentando incluir sid de C -> HTTP 400 e envelope de C não persistido
+        body_edit_bad, e2ee_edit_bad = build_e2ee(a, b, ok_cid, "Edit vazado", [*keys_ab["devices"], dev_c])
+        st, _ = self.call("/v1/edit", {"id": mid, "body": body_edit_bad, "e2ee": e2ee_edit_bad}, ta)
+        self.assertEqual(st, 400)
+        with server.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM e2ee_envelopes WHERE session=?", (server.digest(tc),)).fetchone()[0], 0)
+
+        # 3. /v1/forward para conversa privada A<->B tentando incluir sid de C -> HTTP 400 e não persistido
+        fwd_bad_cid = "e2ee-outsider-fwd-01"
+        body_fwd_bad, e2ee_fwd_bad = build_e2ee(a, b, fwd_bad_cid, "Fwd vazado", [*keys_ab["devices"], dev_c])
+        st, _ = self.call("/v1/forward", {"source_id": mid, "target": b, "client_id": fwd_bad_cid, "body": body_fwd_bad, "e2ee": e2ee_fwd_bad}, ta)
+        self.assertEqual(st, 400)
+        with server.db() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM messages WHERE client_id=?", (fwd_bad_cid,)).fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM e2ee_envelopes WHERE session=?", (server.digest(tc),)).fetchone()[0], 0)
 
 if __name__=="__main__": unittest.main()

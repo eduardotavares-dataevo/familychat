@@ -61,8 +61,9 @@ test('browsers without Badging API still show the system notification',async()=>
   assert.deepEqual(w.messages,['familychat-push']);
 });
 
-test('service worker uses shell cache version 170',()=>{
-  assert.match(source,/const CACHE='familychat-shell-170';/);
+test('service worker uses shell cache version 180 and caches e2ee.js',()=>{
+  assert.match(source,/const CACHE='familychat-shell-180';/);
+  assert.match(source,/'\/app\/e2ee\.js'/);
 });
 
 test('PWA mobile layout keeps conversations and 3-dots menu anchored at the top',()=>{
@@ -77,9 +78,11 @@ test('PWA assets satisfy strict CSP without inline styles, scripts or unsafe DOM
   const path=require('node:path');
   const webDir=path.join(__dirname,'../server/web');
   const appJs=fs.readFileSync(path.join(webDir,'app.js'),'utf8');
+  const e2eeJs=fs.readFileSync(path.join(webDir,'e2ee.js'),'utf8');
   const appHtml=fs.readFileSync(path.join(webDir,'app.html'),'utf8');
   const indexHtml=fs.readFileSync(path.join(webDir,'index.html'),'utf8');
   assert.doesNotMatch(appJs,/\.style\b|setAttribute\s*\(\s*['"]style['"]|innerHTML|outerHTML|insertAdjacentHTML|\beval\s*\(|new\s+Function\b/);
+  assert.doesNotMatch(e2eeJs,/\.style\b|setAttribute\s*\(\s*['"]style['"]|innerHTML|outerHTML|insertAdjacentHTML|\beval\s*\(|new\s+Function\b/);
   assert.doesNotMatch(appHtml,/\bstyle\s*=|\bon[a-z]+\s*=|<style\b|<script(?![^>]*\bsrc=)/i);
   assert.doesNotMatch(indexHtml,/\bstyle\s*=|\bon[a-z]+\s*=|<style\b|<script(?![^>]*\bsrc=)/i);
 });

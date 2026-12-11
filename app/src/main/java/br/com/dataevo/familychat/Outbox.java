@@ -30,7 +30,7 @@ final class Outbox {
     }
     static JSONObject read(File f)throws Exception{
         byte[] bytes=new AtomicFile(f).readFully();
-        if(bytes.length<28||bytes.length>1600000)throw new IOException("Registro inválido");
+        if(bytes.length<28||bytes.length>2_200_000)throw new IOException("Registro inválido");
         Cipher cipher=Cipher.getInstance("AES/GCM/NoPadding");
         cipher.init(Cipher.DECRYPT_MODE,Api.key(),new GCMParameterSpec(128,bytes,0,12));
         return new JSONObject(new String(cipher.doFinal(bytes,12,bytes.length-12),StandardCharsets.UTF_8));
@@ -97,8 +97,14 @@ final class Outbox {
                     synchronized(Outbox.class){entry=read(f);}
                     if(entry.optBoolean("failed"))continue;
                     JSONObject payload=entry.getJSONObject("payload");
+                    JSONObject wire=entry.optJSONObject("wire_payload");
+                    if(wire==null){
+                        E2eeStore.PreparedPayload prep=E2eeStore.prepareSendPayload(c,session,uid,payload);
+                        wire=prep.wirePayload;
+                        synchronized(Outbox.class){entry.put("wire_payload",wire);write(f,entry);}
+                    }
                     try{
-                        Api.callSession(c,"/v1/send",payload,session);
+                        Api.callSession(c,"/v1/send",wire,session);
                         synchronized(Outbox.class){new AtomicFile(f).delete();}
                         sent++;
                         new android.os.Handler(android.os.Looper.getMainLooper()).post(()->{if(session.equals(Api.token(c)))MessageService.sent(payload.optLong("target"));});
