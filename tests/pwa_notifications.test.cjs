@@ -61,8 +61,16 @@ test('browsers without Badging API still show the system notification',async()=>
   assert.deepEqual(w.messages,['familychat-push']);
 });
 
-test('service worker uses shell cache version 150',()=>{
-  assert.match(source,/const CACHE='familychat-shell-150';/);
+test('service worker uses shell cache version 160',()=>{
+  assert.match(source,/const CACHE='familychat-shell-160';/);
+});
+
+test('PWA mobile layout keeps conversations and 3-dots menu anchored at the top',()=>{
+  const path=require('node:path');
+  const css=fs.readFileSync(path.join(__dirname,'../server/web/style.css'),'utf8');
+  assert.match(css,/#status\{[^}]*margin:0 auto/);
+  assert.match(css,/#home\{[^}]*flex:1 0 auto/);
+  assert.match(css,/#extra\{[^}]*flex:1 0 auto/);
 });
 
 test('PWA assets satisfy strict CSP without inline styles, scripts or unsafe DOM sinks',()=>{

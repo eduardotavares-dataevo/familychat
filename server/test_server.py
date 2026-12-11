@@ -1027,4 +1027,183 @@ class FamilyChatTest(unittest.TestCase):
         with patch("server.time.monotonic",return_value=base_t+server.TYPING_TTL_SECONDS+0.1):
             self.assertEqual(self.call("/v1/history",{"target":0},ta)[1]["typing"],[])
 
+    def test_v160_age_encrypted_backup_rotation_and_offsite_compat(self):
+        import shutil, subprocess
+        from unittest.mock import patch
+        from backup import verified_backup, load_backup_recipient
+        age_bin = shutil.which("age") or str(Path.home() / ".local" / "bin" / "age")
+        keygen_bin = shutil.which("age-keygen") or str(Path.home() / ".local" / "bin" / "age-keygen")
+        if not (Path(age_bin).is_file() and Path(keygen_bin).is_file()):
+            self.skipTest("age não instalado neste host")
+        orig_path = os.environ.get("PATH", "")
+        bin_dir = str(Path(age_bin).parent)
+        if bin_dir not in orig_path.split(":"):
+            os.environ["PATH"] = bin_dir + ":" + orig_path
+        try:
+            self.account("age-a@example.com", "Ana")
+            key_file = Path(self.tmp.name) / "age.key"
+            pub_file = Path(self.tmp.name) / "backup-recipient.pub"
+            subprocess.check_output([keygen_bin, "-o", str(key_file)], stderr=subprocess.STDOUT, text=True)
+            pub = subprocess.check_output([keygen_bin, "-y", str(key_file)], text=True).strip()
+            pub_file.write_text(pub + "\n", encoding="utf-8")
+            self.assertEqual(load_backup_recipient(pub_file), pub)
+            # Recusa chave privada no arquivo de destinatário
+            bad_file = Path(self.tmp.name) / "bad.pub"
+            bad_file.write_text(key_file.read_text(encoding="utf-8"), encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                load_backup_recipient(bad_file)
+            # Backup cifrado via env var: .sqlite3.age com 0600, sem .sqlite3 residual
+            bdir = Path(self.tmp.name) / "enc-backups"
+            with patch.dict(os.environ, {"FAMILYCHAT_BACKUP_AGE_RECIPIENT_FILE": str(pub_file)}):
+                verified_backup(server.DB, bdir, retention=2)
+                verified_backup(server.DB, bdir, retention=2)
+                b3 = verified_backup(server.DB, bdir, retention=2)
+            self.assertTrue(b3.name.endswith(".sqlite3.age"))
+            self.assertEqual(b3.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(bdir.glob("*.sqlite3")), [])
+            self.assertEqual(len(list(bdir.glob("familychat-*.sqlite3.age"))), 2)
+            # Decifragem e integridade SQLite
+            raw = subprocess.check_output([age_bin, "-d", "-i", str(key_file), str(b3)])
+            self.assertTrue(raw.startswith(b"SQLite format 3\x00"))
+            # encrypt=False e offsite-staging não cifram
+            offsite = Path(self.tmp.name) / "offsite-staging"
+            with patch.dict(os.environ, {"FAMILYCHAT_BACKUP_AGE_RECIPIENT_FILE": str(pub_file)}):
+                plain_off = verified_backup(server.DB, offsite, retention=2)
+                plain_exp = verified_backup(server.DB, bdir, retention=2, encrypt=False)
+            self.assertTrue(plain_off.name.endswith(".sqlite3"))
+            self.assertTrue(plain_exp.name.endswith(".sqlite3"))
+        finally:
+            os.environ["PATH"] = orig_path
+
+    def test_v160_persistent_rate_limits_and_xff_anti_spoofing(self):
+        def post_xff(payload, xff):
+            req = Request(
+                self.url + "/v1/login",
+                data=json.dumps(payload).encode(),
+                headers={"Content-Type": "application/json", "X-Forwarded-For": xff},
+            )
+            try:
+                with urlopen(req, timeout=15) as r:
+                    return r.status
+            except HTTPError as e:
+                return e.code
+
+        # 1) Persistente sobrevive a LIMITS.clear() e nunca grava e-mail ou IP em claro
+        mail = "rl-persist@example.com"
+        for _ in range(8):
+            st, _ = self.call("/v1/login", {"email": mail, "password": "wrong-password-1"})
+            self.assertEqual(st, 401)
+        server.LIMITS.clear()
+        st, _ = self.call("/v1/login", {"email": mail, "password": "wrong-password-1"})
+        self.assertEqual(st, 429)
+        with server.db() as conn:
+            buckets = [r["bucket"] for r in conn.execute("SELECT bucket FROM rate_limits").fetchall()]
+        self.assertTrue(buckets)
+        for b in buckets:
+            self.assertNotIn(mail, b)
+            self.assertNotIn("127.0.0.1", b)
+        # 2) Anti-spoofing de X-Forwarded-For: usa o ÚLTIMO IP válido quando peer é privado/loopback
+        for i in range(25):
+            st = post_xff(
+                {"email": f"spray{i}@example.com", "password": "wrong-password-1"},
+                f"198.51.100.{i + 1}, 203.0.113.99",
+            )
+            self.assertEqual(st, 401)
+        st_blk = post_xff(
+            {"email": "spray-over@example.com", "password": "wrong-password-1"},
+            "198.51.100.250, 203.0.113.99",
+        )
+        self.assertEqual(st_blk, 429)
+
+    def test_v160_sessions_list_revoke_backfill_throttle_and_security_headers(self):
+        import base64
+        from unittest.mock import patch
+        a, ta = self.account("ses-a@example.com", "Ana")
+        b, tb = self.account("ses-b@example.com", "Bruno")
+        # Cria segunda sessão com rótulo de dispositivo
+        st, login2 = self.call("/v1/login", {"email": "ses-a@example.com", "password": "test-password-123", "device": "Samsung Galaxy S24"})
+        self.assertEqual(st, 200)
+        ta2 = login2["token"]
+        # Cria sessão legada (sem linha em session_meta) para testar backfill
+        legacy_tok = "legacy-token-pre-160-0001"
+        legacy_dig = server.digest(legacy_tok)
+        with server.db() as conn:
+            conn.execute("INSERT INTO sessions VALUES(?,?,?)", (legacy_dig, a, server.now() + 86400))
+            conn.execute("INSERT INTO push_subscriptions VALUES(?,?,?,?)", ("https://fcm.googleapis.com/fcm/send/leg1", legacy_dig, "k", "a"))
+        # GET /v1/sessions lista as 3 sessões, atual primeiro, com backfill da legada e sem digest/token
+        st, res = self.call("/v1/sessions", token=ta2)
+        self.assertEqual(st, 200)
+        sessions = res["sessions"]
+        self.assertEqual(len(sessions), 3)
+        self.assertTrue(sessions[0]["current"])
+        self.assertEqual(sessions[0]["label"], "Samsung Galaxy S24")
+        for s in sessions:
+            self.assertNotIn("digest", s)
+            self.assertNotIn("token", s)
+        # Não pode revogar a sessão atual -> 400
+        self.assertEqual(self.call("/v1/sessions/revoke", {"id": sessions[0]["id"]}, ta2)[0], 400)
+        # Outro usuário não pode revogar sessão de Ana -> 404
+        self.assertEqual(self.call("/v1/sessions/revoke", {"id": sessions[1]["id"]}, tb)[0], 404)
+        # Revoga sessão legada -> 200, derruba sessão e push_subscriptions por cascade
+        leg_item = next(s for s in sessions if s["label"] == "Sessão anterior")
+        self.assertEqual(self.call("/v1/sessions/revoke", {"id": leg_item["id"]}, ta2)[0], 200)
+        self.assertEqual(self.call("/v1/me", token=legacy_tok)[0], 401)
+        with server.db() as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM push_subscriptions WHERE session=?", (legacy_dig,)).fetchone())
+        # Throttle de last_seen (>= 300s)
+        with server.db() as conn:
+            before_ls = conn.execute("SELECT last_seen FROM session_meta WHERE digest=?", (server.digest(ta2),)).fetchone()["last_seen"]
+        with patch("server.now", return_value=before_ls + 120):
+            self.assertEqual(self.call("/v1/me", token=ta2)[0], 200)
+        with server.db() as conn:
+            mid_ls = conn.execute("SELECT last_seen FROM session_meta WHERE digest=?", (server.digest(ta2),)).fetchone()["last_seen"]
+        self.assertEqual(mid_ls, before_ls)
+        with patch("server.now", return_value=before_ls + 360):
+            self.assertEqual(self.call("/v1/me", token=ta2)[0], 200)
+        with server.db() as conn:
+            after_ls = conn.execute("SELECT last_seen FROM session_meta WHERE digest=?", (server.digest(ta2),)).fetchone()["last_seen"]
+        self.assertEqual(after_ls, before_ls + 360)
+        # Cabeçalhos de segurança em /app/, /v1/me, /v1/avatar/<uid> e /download/familychat.apk
+        jpg = base64.b64encode(b"\xff\xd8\xff\xe0av\xff\xd9").decode()
+        self.assertEqual(self.call("/v1/avatar", {"data": jpg}, ta2)[0], 200)
+        apk_path = Path(self.tmp.name) / "dummy.apk"
+        apk_path.write_bytes(b"PK\x03\x04dummyapk")
+        with patch.object(server, "APK", apk_path):
+            for path, hdrs in (
+                ("/app/", {}),
+                ("/v1/me", {"Authorization": "Bearer " + ta2}),
+                (f"/v1/avatar/{a}", {"Authorization": "Bearer " + ta2}),
+                ("/download/familychat.apk", {}),
+            ):
+                with urlopen(Request(self.url + path, headers=hdrs), timeout=15) as r:
+                    self.assertEqual(r.status, 200, path)
+                    self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertEqual(r.headers.get("Referrer-Policy"), "no-referrer")
+                    self.assertEqual(r.headers.get("Cross-Origin-Opener-Policy"), "same-origin")
+                    self.assertEqual(r.headers.get("Cross-Origin-Resource-Policy"), "same-origin")
+                    self.assertIn("geolocation=()", r.headers.get("Permissions-Policy") or "")
+        # Zero ALTER TABLE nas tabelas pré-existentes
+        with server.db() as conn:
+            sess_cols = [r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()]
+            self.assertEqual(sess_cols, ["digest", "uid", "expires"])
+
+    def test_password_min_length_six(self):
+        admin_uid, admin_tok = self.account("adm-pw6@example.com", "Admin")
+        with server.db() as conn:
+            conn.execute("INSERT INTO administrators VALUES(?)", (admin_uid,))
+            conn.execute("INSERT INTO invites VALUES(?,?,?)", ("pw6@example.com", server.digest("inv-pw6"), server.now() + 3600))
+        st_short, body_short = self.call("/v1/register", {"email": "pw6@example.com", "name": "Maria", "password": "12345", "invite": "inv-pw6"})
+        self.assertEqual(st_short, 400)
+        self.assertIn("6 caracteres", body_short.get("error", ""))
+        st_ok, reg = self.call("/v1/register", {"email": "pw6@example.com", "name": "Maria", "password": "123456", "invite": "inv-pw6"})
+        self.assertEqual(st_ok, 200)
+        tok = reg["token"]
+        uid = reg["uid"]
+        self.assertEqual(self.call("/v1/password", {"current": "123456", "password": "abcde"}, tok)[0], 400)
+        self.assertEqual(self.call("/v1/password", {"current": "123456", "password": "abcdef"}, tok)[0], 200)
+        code = self.call("/v1/admin/recovery", {"id": uid}, admin_tok)[1]["code"]
+        self.assertEqual(self.call("/v1/recover", {"email": "pw6@example.com", "code": code, "password": "65432"})[0], 400)
+        self.assertEqual(self.call("/v1/recover", {"email": "pw6@example.com", "code": code, "password": "654321"})[0], 200)
+        self.assertEqual(self.call("/v1/login", {"email": "pw6@example.com", "password": "654321"})[0], 200)
+
 if __name__=="__main__": unittest.main()

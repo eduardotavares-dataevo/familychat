@@ -43,6 +43,8 @@ final class Api {
     static String reminderKey(Context c){return "repeat_requests_"+prefs(c).getLong("uid",0);}
     static boolean repeatRequests(Context c){return ReminderPolicy.repeatEnabled(isAdmin(c),prefs(c).getBoolean(reminderKey(c),true));}
     static void setRepeatRequests(Context c,boolean enabled){if(isAdmin(c))prefs(c).edit().putBoolean(reminderKey(c),enabled).apply();}
+    static boolean screenSecure(Context c){return prefs(c).getBoolean("screen_secure",true);}
+    static void setScreenSecure(Context c,boolean enabled){prefs(c).edit().putBoolean("screen_secure",enabled).apply();}
     static class Failure extends IOException {final int status;Failure(int s,String m){super(m);status=s;}}
     static JSONObject call(Context c,String path,JSONObject body,boolean auth) throws Exception {
         return callSession(c,path,body,auth?token(c):null);

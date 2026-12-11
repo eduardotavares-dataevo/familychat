@@ -1,6 +1,7 @@
 FROM python:3.11-slim
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 FAMILYCHAT_DB=/data/chat.sqlite3 FAMILYCHAT_APK=/app/familychat.apk
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 FAMILYCHAT_DB=/data/chat.sqlite3 FAMILYCHAT_APK=/app/familychat.apk FAMILYCHAT_BACKUP_AGE_RECIPIENT_FILE=/data/backup-recipient.pub
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends age && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir pywebpush==2.5.0
 RUN mkdir /data && chown 10001:10001 /data
 COPY server/server.py /app/server.py

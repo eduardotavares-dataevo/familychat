@@ -190,4 +190,55 @@ final class ChatPresentation {
         }
         return prefix+content;
     }
+    static String formatDeviceLabel(String manufacturer,String model){
+        String mfg=cleanDevicePart(manufacturer);
+        String mdl=cleanDevicePart(model);
+        String combined;
+        if(mfg.isEmpty()&&mdl.isEmpty()){
+            combined="Android";
+        }else if(mfg.isEmpty()){
+            combined=mdl;
+        }else if(mdl.isEmpty()){
+            combined=capitalizeWord(mfg);
+        }else if(mdl.toLowerCase(Locale.ROOT).startsWith(mfg.toLowerCase(Locale.ROOT))){
+            combined=capitalizeWord(mdl);
+        }else{
+            combined=capitalizeWord(mfg)+" "+mdl;
+        }
+        return combined.length()>64?combined.substring(0,64).trim():combined;
+    }
+    private static String cleanDevicePart(String raw){
+        if(raw==null)return "";
+        StringBuilder sb=new StringBuilder();
+        boolean prevSpace=true;
+        for(int i=0;i<raw.length();i++){
+            char ch=raw.charAt(i);
+            if(ch<32||ch==127)ch=' ';
+            if(Character.isWhitespace(ch)){
+                if(!prevSpace){sb.append(' ');prevSpace=true;}
+            }else{
+                sb.append(ch);prevSpace=false;
+            }
+        }
+        return sb.toString().trim();
+    }
+    private static String capitalizeWord(String value){
+        if(value.isEmpty())return value;
+        char first=value.charAt(0);
+        if(Character.isLowerCase(first))return Character.toUpperCase(first)+value.substring(1);
+        return value;
+    }
+    static String formatSessionLastSeen(long lastSeenEpochSec,long nowEpochSec){
+        if(lastSeenEpochSec<=0L)return "Recente";
+        long diff=Math.max(0L,nowEpochSec-lastSeenEpochSec);
+        if(diff<60L)return "Ativo agora";
+        if(diff<3600L)return "Há "+(diff/60L)+" min";
+        if(diff<86400L)return "Há "+(diff/3600L)+" h";
+        if(diff<86400L*30L){
+            long days=diff/86400L;
+            return days==1L?"Há 1 dia":"Há "+days+" dias";
+        }
+        long months=Math.max(1L,diff/(86400L*30L));
+        return months==1L?"Há 1 mês":"Há "+months+" meses";
+    }
 }

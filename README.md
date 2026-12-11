@@ -8,7 +8,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8 ou superior">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-1.5.0-087b66" alt="Versão 1.5.0">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-1.6.0-087b66" alt="Versão 1.6.0">
   <img src="https://img.shields.io/badge/tema-dark-17272d" alt="Tema escuro">
   <img src="https://img.shields.io/badge/acesso-por%20convite-7626c9" alt="Acesso por convite">
 </p>
@@ -110,7 +110,7 @@ O painel também permite acompanhar convites, renovar ou cancelar convites pende
 
 1. Instale e abra o FamilyChat.
 2. Toque em **Tenho um convite**.
-3. Preencha o e-mail convidado, seu nome, uma senha com pelo menos 10 caracteres e o código recebido.
+3. Preencha o e-mail convidado, seu nome, uma senha com pelo menos 6 caracteres e o código recebido.
 4. Toque em **Criar conta**.
 
 Mantenha o código e a senha em privado. O convite é de uso único.

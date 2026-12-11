@@ -24,7 +24,7 @@ trap 'rm -f "$temporary"' EXIT
 # No unencrypted SQLite file is written to the backup destination.
 /usr/bin/ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
     -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -i "$ssh_key" "$host" \
-    'docker exec familychat python -c '"'"'from backup import verified_backup; import sys; from pathlib import Path; p=verified_backup("/data/chat.sqlite3","/data/offsite-staging",retention=2); sys.stdout.buffer.write(p.read_bytes())'"'"'' \
+    'docker exec familychat python -c '"'"'from backup import verified_backup; import sys; p=verified_backup("/data/chat.sqlite3","/data/offsite-staging",retention=2,encrypt=False); sys.stdout.buffer.write(p.read_bytes()); p.unlink(missing_ok=True)'"'"'' \
     | "$age_bin/age" -r "$recipient" > "$temporary"
 
 # Verify decryption, SQLite integrity and an actual in-memory restore.

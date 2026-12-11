@@ -84,7 +84,18 @@ public class MainActivity extends Activity {
     long flashHighlightMid=0;
     Runnable clearFlashHighlight;
     final java.util.Set<Dialog> activeDialogs=java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
-    void showTracked(Dialog dialog){activeDialogs.add(dialog);dialog.show();}
+    void applyScreenSecurity(){
+        if(getWindow()==null)return;
+        if(Api.screenSecure(this))getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    }
+    void showTracked(Dialog dialog){
+        activeDialogs.add(dialog);
+        if(Api.screenSecure(this)&&dialog.getWindow()!=null){
+            dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        }
+        dialog.show();
+    }
     void dismissDialogs(){for(Dialog dialog:new java.util.ArrayList<>(activeDialogs))if(dialog.isShowing())dialog.dismiss();activeDialogs.clear();}
     final ExecutorService mediaIo=Executors.newSingleThreadExecutor();
     final ExecutorService queueIo=Executors.newSingleThreadExecutor();
@@ -272,6 +283,7 @@ public class MainActivity extends Activity {
     void error(Exception e){Toast.makeText(this,e.getMessage()==null?"Falha de conexão":e.getMessage(),Toast.LENGTH_LONG).show();}
     @Override public void onCreate(Bundle b){
         super.onCreate(b);
+        applyScreenSecurity();
         if(b==null){
             CaptureProvider.clearCache(this);
         }else{
@@ -431,7 +443,7 @@ public class MainActivity extends Activity {
         if(!register){Button recovery=button("Esqueci minha senha");form.addView(recovery);recovery.setOnClickListener(v->recoverAccount(mail.getText().toString()));}
         TextView notice=text("Acesso por convite. Mensagens protegidas em trânsito por HTTPS.",13);form.addView(notice);
         enter.setOnClickListener(v->{enter.setEnabled(false);switcher.setEnabled(false);String m=mail.getText().toString(),p=password.getText().toString(),n=name.getText().toString(),i=invite.getText().toString();
-            io.execute(()->{try{JSONObject r=Api.call(this,register?"/v1/register":"/v1/login",Api.obj("email",m,"password",p,"name",n,"invite",i),false);
+            io.execute(()->{try{JSONObject r=Api.call(this,register?"/v1/register":"/v1/login",Api.obj("email",m,"password",p,"name",n,"invite",i,"device",ChatPresentation.formatDeviceLabel(Build.MANUFACTURER,Build.MODEL)),false);
                 Api.save(this,r.getString("token"),r.getLong("uid"));runOnUiThread(()->{people();permissions();});
             }catch(Exception e){runOnUiThread(()->{enter.setEnabled(true);switcher.setEnabled(true);error(e);});}});
         });
@@ -441,12 +453,12 @@ public class MainActivity extends Activity {
         LinearLayout panel=vertical();panel.setPadding(dp(16),dp(8),dp(16),dp(8));
         panel.addView(text("Peça um código de recuperação ao administrador da família. O código vale por uma hora.",14));
         EditText email=field("E-mail",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS);email.setText(initialEmail);
-        EditText code=field("Código de recuperação",InputType.TYPE_CLASS_TEXT);EditText password=passwordField("Nova senha (10+ caracteres)");
+        EditText code=field("Código de recuperação",InputType.TYPE_CLASS_TEXT);EditText password=passwordField("Nova senha (6+ caracteres)");
         panel.addView(email);panel.addView(code);panel.addView(password);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Recuperar conta").setView(panel).setNegativeButton("Cancelar",null).setPositiveButton("Redefinir",null).create();
         dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             String m=email.getText().toString(),c=code.getText().toString(),p=password.getText().toString();
-            if(p.length()<10||p.length()>128){password.setError("Use de 10 a 128 caracteres");return;}
+            if(p.length()<6||p.length()>128){password.setError("Use de 6 a 128 caracteres");return;}
             v.setEnabled(false);io.execute(()->{try{
                 Api.call(this,"/v1/recover",Api.obj("email",m,"code",c,"password",p),false);
                 runOnUiThread(()->{dialog.dismiss();Toast.makeText(this,"Senha redefinida. Entre novamente.",Toast.LENGTH_LONG).show();});
@@ -455,22 +467,22 @@ public class MainActivity extends Activity {
     }
     void changePassword(){
         LinearLayout panel=vertical();panel.setPadding(dp(16),dp(8),dp(16),dp(8));
-        EditText current=passwordField("Senha atual"),next=passwordField("Nova senha (10+ caracteres)");panel.addView(current);panel.addView(next);
+        EditText current=passwordField("Senha atual"),next=passwordField("Nova senha (6+ caracteres)");panel.addView(current);panel.addView(next);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Alterar senha").setView(panel).setNegativeButton("Cancelar",null).setPositiveButton("Salvar",null).create();
         String session=Api.token(this);
         dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
             String old=current.getText().toString(),password=next.getText().toString();
-            if(password.length()<10||password.length()>128){next.setError("Use de 10 a 128 caracteres");return;}
+            if(password.length()<6||password.length()>128){next.setError("Use de 6 a 128 caracteres");return;}
             v.setEnabled(false);io.execute(()->{try{
                 Api.callSession(this,"/v1/password",Api.obj("current",old,"password",password),session);
                 runOnUiThread(()->{dialog.dismiss();Toast.makeText(this,"Senha alterada e demais sessões encerradas.",Toast.LENGTH_LONG).show();});
             }catch(Exception e){runOnUiThread(()->{v.setEnabled(true);error(e);});}});
         }));showTracked(dialog);
     }
-    void revokeOtherSessions(){
+    void revokeOtherSessions(Runnable onDone){
         String session=Api.token(this);new AlertDialog.Builder(this).setTitle("Encerrar outras sessões?").setMessage("Os outros aparelhos precisarão entrar novamente. Este aparelho continuará conectado.").setNegativeButton("Cancelar",null).setPositiveButton("Encerrar",(d,w)->io.execute(()->{try{
             Api.callSession(this,"/v1/sessions/revoke-others",Api.obj(),session);
-            runOnUiThread(()->Toast.makeText(this,"Outras sessões encerradas.",Toast.LENGTH_LONG).show());
+            runOnUiThread(()->{Toast.makeText(this,"Outras sessões encerradas.",Toast.LENGTH_LONG).show();if(onDone!=null)onDone.run();});
         }catch(Exception e){runOnUiThread(()->error(e));}})).show();
     }
     void issueRecovery(long member,String name){
@@ -531,8 +543,68 @@ public class MainActivity extends Activity {
                 +"\n\nTransporte: HTTPS (long polling). As permissões não garantem entrega quando o sistema interrompe o serviço.";
             new AlertDialog.Builder(this).setTitle("Diagnóstico neste aparelho").setMessage(details).setPositiveButton("Fechar",null).show();
         });
+        Switch screenSecure=new Switch(this);screenSecure.setText("Proteger tela contra capturas");screenSecure.setTextSize(16);screenSecure.setMinHeight(dp(48));screenSecure.setChecked(Api.screenSecure(this));panel.addView(screenSecure,new LinearLayout.LayoutParams(-1,dp(52)));
+        panel.addView(text("Impede capturas de tela e oculta prévia do aplicativo na troca de telas recentes.",13));
         Button password=button("Alterar senha");panel.addView(password);password.setOnClickListener(v->changePassword());
-        Button sessions=button("Encerrar outras sessões");panel.addView(sessions);sessions.setOnClickListener(v->revokeOtherSessions());
+        LinearLayout sessionsCard=vertical();sessionsCard.setBackground(rounded(SURFACE,14));sessionsCard.setPadding(dp(14),dp(12),dp(14),dp(12));
+        LinearLayout.LayoutParams sclp=new LinearLayout.LayoutParams(-1,-2);sclp.topMargin=dp(10);sclp.bottomMargin=dp(10);
+        TextView sessionsHeading=text("Aparelhos conectados",15);sessionsHeading.setTypeface(null,Typeface.BOLD);sessionsHeading.setTextColor(ACCENT);sessionsCard.addView(sessionsHeading);
+        LinearLayout sessionsList=vertical();sessionsCard.addView(sessionsList,new LinearLayout.LayoutParams(-1,-2));
+        panel.addView(sessionsCard,sclp);
+        final Runnable[] reloadSessions=new Runnable[1];
+        reloadSessions[0]=()->{
+            sessionsList.removeAllViews();
+            TextView loadingTxt=text("Carregando aparelhos...",13);loadingTxt.setTextColor(MUTED);loadingTxt.setPadding(0,dp(8),0,dp(4));
+            sessionsList.addView(loadingTxt);
+            String curSession=Api.token(this);
+            io.execute(()->{
+                try{
+                    JSONObject res=Api.callSession(this,"/v1/sessions",null,curSession);
+                    JSONArray arr=res.optJSONArray("sessions");
+                    runOnUiThread(()->{
+                        if(!logged||!curSession.equals(Api.token(this)))return;
+                        sessionsList.removeAllViews();
+                        if(arr==null||arr.length()==0){
+                            TextView empty=text("Nenhuma sessão ativa encontrada.",13);empty.setTextColor(MUTED);empty.setPadding(0,dp(6),0,dp(4));sessionsList.addView(empty);return;
+                        }
+                        long nowSec=System.currentTimeMillis()/1000L;
+                        for(int i=0;i<arr.length();i++){
+                            JSONObject s=arr.optJSONObject(i);if(s==null)continue;
+                            long sid=s.optLong("id",0);
+                            String lbl=s.optString("label","Aparelho");
+                            long lastSeen=s.optLong("last_seen",0);
+                            boolean isCur=s.optBoolean("current",false);
+                            LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(0,dp(8),0,dp(8));
+                            LinearLayout info=vertical();
+                            TextView titleV=text(lbl,14);titleV.setTypeface(null,Typeface.BOLD);info.addView(titleV);
+                            TextView subV=text(ChatPresentation.formatSessionLastSeen(lastSeen,nowSec),12);subV.setTextColor(MUTED);info.addView(subV);
+                            row.addView(info,new LinearLayout.LayoutParams(0,-2,1));
+                            if(isCur){
+                                TextView badge=text("Este aparelho",12);badge.setTextColor(Color.WHITE);badge.setBackground(rounded(ACTION,10));badge.setPadding(dp(10),dp(6),dp(10),dp(6));
+                                row.addView(badge,new LinearLayout.LayoutParams(-2,-2));
+                            }else{
+                                Button rev=button("Encerrar");rev.setMinHeight(dp(48));rev.setTextSize(13);rev.setPadding(dp(12),0,dp(12),0);
+                                rev.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Encerrar sessão?").setMessage("O aparelho \""+lbl+"\" precisará entrar novamente.").setNegativeButton("Cancelar",null).setPositiveButton("Encerrar",(dd,ww)->io.execute(()->{
+                                    try{
+                                        Api.callSession(this,"/v1/sessions/revoke",Api.obj("id",sid),curSession);
+                                        runOnUiThread(()->{Toast.makeText(this,"Sessão encerrada.",Toast.LENGTH_SHORT).show();reloadSessions[0].run();});
+                                    }catch(Exception ex){runOnUiThread(()->error(ex));}
+                                })).show());
+                                row.addView(rev,new LinearLayout.LayoutParams(-2,-2));
+                            }
+                            sessionsList.addView(row,new LinearLayout.LayoutParams(-1,-2));
+                        }
+                    });
+                }catch(Exception ex){
+                    runOnUiThread(()->{
+                        sessionsList.removeAllViews();
+                        TextView err=text("Não foi possível carregar os aparelhos.",13);err.setTextColor(MUTED);err.setPadding(0,dp(6),0,dp(4));sessionsList.addView(err);
+                    });
+                }
+            });
+        };
+        reloadSessions[0].run();
+        Button sessions=button("Encerrar outras sessões");panel.addView(sessions);sessions.setOnClickListener(v->revokeOtherSessions(reloadSessions[0]));
         Button update=button("Verificar atualização do aplicativo");panel.addView(update);update.setOnClickListener(v->checkUpdate());
         Button logout=button("Sair da conta");panel.addView(logout);
         ScrollView settingsScroll=new ScrollView(this);settingsScroll.setFillViewport(true);
@@ -540,6 +612,14 @@ public class MainActivity extends Activity {
         settingsWrap.addView(panel,new LinearLayout.LayoutParams(constrainedWidth(680),-2));
         settingsScroll.addView(settingsWrap);
         AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Configurações").setView(settingsScroll).setPositiveButton("Fechar",null).create();
+        screenSecure.setOnCheckedChangeListener((v,on)->{
+            Api.setScreenSecure(this,on);
+            applyScreenSecurity();
+            if(dialog.getWindow()!=null){
+                if(on)dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+                else dialog.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+            }
+        });
         dialog.setOnDismissListener(d->{settingsAvatarSlot=null;settingsRemoveAvatarBtn=null;});
         logout.setOnClickListener(v->{if(busy)return;new AlertDialog.Builder(this).setTitle("Sair da conta?").setMessage("O histórico local será limpo. Mensagens na fila ficam protegidas neste aparelho e poderão ser enviadas quando você entrar novamente na mesma conta.").setNegativeButton("Cancelar",null).setPositiveButton("Sair",(a,w)->{dialog.dismiss();String session=Api.token(this);endLocalSession();io.execute(()->{try{Api.callSession(this,"/v1/logout",Api.obj(),session);}catch(Exception ignored){}});}).show();});
         showTracked(dialog);

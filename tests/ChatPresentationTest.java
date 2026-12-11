@@ -147,6 +147,17 @@ public final class ChatPresentationTest {
         expect(sq2[0]==0&&sq2[1]==200&&sq2[2]==500);
         int[] sq3=ChatPresentation.centerCropSquareBounds(0,400);
         expect(sq3[0]==0&&sq3[1]==0&&sq3[2]==0);
-        System.out.println("ChatPresentation: 135 assertions passed");
+        expect("Samsung SM-S921B".equals(ChatPresentation.formatDeviceLabel("samsung","SM-S921B")));
+        expect("Pixel 8".equals(ChatPresentation.formatDeviceLabel("Google","Google Pixel 8"))||"Google Pixel 8".equals(ChatPresentation.formatDeviceLabel("Google","Google Pixel 8")));
+        expect("Google Pixel 8".equals(ChatPresentation.formatDeviceLabel("google","Google Pixel 8")));
+        expect("Android".equals(ChatPresentation.formatDeviceLabel("  ",null)));
+        expect(ChatPresentation.formatDeviceLabel("A".repeat(40),"B".repeat(40)).length()<=64);
+        expect("Ativo agora".equals(ChatPresentation.formatSessionLastSeen(1000L,1030L)));
+        expect("Há 5 min".equals(ChatPresentation.formatSessionLastSeen(1000L,1300L)));
+        expect("Há 2 h".equals(ChatPresentation.formatSessionLastSeen(1000L,8200L)));
+        expect("Há 1 dia".equals(ChatPresentation.formatSessionLastSeen(1000L,1000L+86400L)));
+        expect("Há 4 dias".equals(ChatPresentation.formatSessionLastSeen(1000L,1000L+4*86400L)));
+        expect("Há 2 meses".equals(ChatPresentation.formatSessionLastSeen(1000L,1000L+65*86400L)));
+        System.out.println("ChatPresentation: 146 assertions passed");
     }
 }

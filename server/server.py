@@ -4,6 +4,7 @@ import base64
 import binascii
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -22,8 +23,8 @@ from urllib.parse import urlsplit, parse_qs
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "1.5.0"
-VERSION_CODE = 150
+VERSION = "1.6.0"
+VERSION_CODE = 160
 EDIT_WINDOW_SECONDS = 900
 AVATAR_MAX_BYTES = 196608
 TYPING_TTL_SECONDS = 6.0
@@ -66,6 +67,9 @@ CREATE TABLE IF NOT EXISTS edited_messages(mid INTEGER PRIMARY KEY REFERENCES me
 CREATE TABLE IF NOT EXISTS forwarded_messages(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, source_mid INTEGER REFERENCES messages(id) ON DELETE SET NULL);
 CREATE TABLE IF NOT EXISTS pinned_messages(chat_a INTEGER NOT NULL, chat_b INTEGER NOT NULL, mid INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, pinned_by INTEGER NOT NULL REFERENCES accounts(id), pinned_at INTEGER NOT NULL, PRIMARY KEY(chat_a, chat_b));
 CREATE TABLE IF NOT EXISTS avatars(uid INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, content BLOB NOT NULL, updated INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS rate_limits(id INTEGER PRIMARY KEY AUTOINCREMENT, bucket TEXT NOT NULL, ts INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS rate_limits_bucket_ts ON rate_limits(bucket, ts);
+CREATE TABLE IF NOT EXISTS session_meta(sid INTEGER PRIMARY KEY AUTOINCREMENT, digest TEXT UNIQUE NOT NULL REFERENCES sessions(digest) ON DELETE CASCADE, label TEXT NOT NULL, created INTEGER NOT NULL, last_seen INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS push_session ON push_subscriptions(session);
 CREATE INDEX IF NOT EXISTS message_target ON messages(target,id);
 CREATE INDEX IF NOT EXISTS receipt_user ON receipts(uid,mid);
@@ -207,17 +211,64 @@ def allow(key, maximum, window):
         if len(old)>=maximum: return False
         LIMITS[key]=old+[t]
         return True
+def allow_persistent(key, maximum, window):
+    if ":" in key:
+        prefix, raw = key.split(":", 1)
+        bucket = prefix + ":" + digest(raw)
+    else:
+        bucket = key + ":" + digest(key)
+    ts_now = now()
+    cutoff = ts_now - window
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("DELETE FROM rate_limits WHERE bucket=? AND ts<=?", (bucket, cutoff))
+        count = c.execute("SELECT COUNT(*) FROM rate_limits WHERE bucket=?", (bucket,)).fetchone()[0]
+        if count >= maximum:
+            return False
+        c.execute("INSERT INTO rate_limits(bucket,ts) VALUES(?,?)", (bucket, ts_now))
+        if ts_now % 31 == 0:
+            c.execute("DELETE FROM rate_limits WHERE ts<=?", (ts_now - 86400,))
+    return True
+def normalize_device_label(raw, is_web, user_agent):
+    if isinstance(raw, str):
+        cleaned = re.sub(r"[\x00-\x1f\x7f]", " ", raw)
+        cleaned = " ".join(cleaned.split())[:64].strip()
+        if cleaned:
+            return cleaned
+    if is_web:
+        ua = (user_agent or "").lower()
+        if "iphone" in ua: return "iPhone / Web"
+        if "ipad" in ua: return "iPad / Web"
+        if "android" in ua: return "Android / Web"
+        if "macintosh" in ua or "mac os x" in ua: return "Mac / Web"
+        if "windows" in ua: return "Windows / Web"
+        if "linux" in ua: return "Linux / Web"
+        return "Navegador Web"
+    return "Android"
 def email(value):
     if not isinstance(value,str): raise Problem(400,"E-mail inválido")
     value=value.strip().lower()
     if len(value)>254 or not EMAIL.fullmatch(value): raise Problem(400,"E-mail inválido")
     return value
-def issue(c,uid):
+def issue(c,uid,label="Android"):
     token=secrets.token_urlsafe(32)
-    c.execute("DELETE FROM sessions WHERE expires<?",(now(),))
-    c.execute("INSERT INTO sessions VALUES(?,?,?)",(digest(token),uid,now()+30*86400))
+    td=digest(token)
+    ts=now()
+    c.execute("DELETE FROM sessions WHERE expires<?",(ts,))
+    c.execute("INSERT INTO sessions VALUES(?,?,?)",(td,uid,ts+30*86400))
+    c.execute("INSERT INTO session_meta(digest,label,created,last_seen) VALUES(?,?,?,?)",(td,label,ts,ts))
     c.execute("DELETE FROM sessions WHERE uid=? AND digest NOT IN (SELECT digest FROM sessions WHERE uid=? ORDER BY expires DESC,rowid DESC LIMIT 10)",(uid,uid))
     return {"token":token,"uid":uid}
+def touch_session(c,token_digest,default_label):
+    ts=now()
+    row=c.execute("SELECT last_seen FROM session_meta WHERE digest=?",(token_digest,)).fetchone()
+    if row is None:
+        srow=c.execute("SELECT expires FROM sessions WHERE digest=?",(token_digest,)).fetchone()
+        if srow is not None:
+            created=max(0,int(srow["expires"])-30*86400)
+            c.execute("INSERT OR IGNORE INTO session_meta(digest,label,created,last_seen) VALUES(?,?,?,?)",(token_digest,default_label,created,ts))
+    elif ts-int(row["last_seen"])>=300:
+        c.execute("UPDATE session_meta SET last_seen=? WHERE digest=?",(ts,token_digest))
 def recovery_code(c,uid):
     code=secrets.token_urlsafe(24)
     c.execute("INSERT INTO recovery_codes VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET digest=excluded.digest,expires=excluded.expires",(uid,digest(code),now()+3600))
@@ -395,13 +446,43 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(35)
+    def send_security_headers(self):
+        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_header("Referrer-Policy","no-referrer")
+        self.send_header("Cross-Origin-Opener-Policy","same-origin")
+        self.send_header("Cross-Origin-Resource-Policy","same-origin")
+        self.send_header("Permissions-Policy","camera=(self), microphone=(self), geolocation=(), payment=(), usb=()")
+    def client_ip(self):
+        peer = (self.client_address[0] if self.client_address else "") or ""
+        try:
+            peer_addr = ipaddress.ip_address(peer)
+        except ValueError:
+            return peer or "unknown"
+        if peer_addr.is_loopback or peer_addr.is_private:
+            xff = self.headers.get("X-Forwarded-For", "")
+            if xff:
+                for part in reversed(xff.split(",")):
+                    candidate = part.strip()
+                    if not candidate:
+                        continue
+                    try:
+                        return str(ipaddress.ip_address(candidate))
+                    except ValueError:
+                        continue
+            xri = (self.headers.get("X-Real-IP") or "").strip()
+            if xri:
+                try:
+                    return str(ipaddress.ip_address(xri))
+                except ValueError:
+                    pass
+        return str(peer_addr)
     def send_json(self,status,payload):
         content=json.dumps(payload,ensure_ascii=False,separators=(",",":")).encode()
         self.send_response(status)
         self.send_header("Content-Type","application/json; charset=utf-8")
         self.send_header("Content-Length",str(len(content)))
         self.send_header("Cache-Control","no-store")
-        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_security_headers()
         if getattr(self,"web_cookie",None) is not None:
             self.send_header("Set-Cookie",self.web_cookie)
         self.end_headers()
@@ -411,7 +492,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type",mime)
         self.send_header("Content-Length",str(len(content)))
         self.send_header("Cache-Control","private, no-store")
-        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_security_headers()
         self.end_headers()
         self.wfile.write(content)
     def download(self):
@@ -421,7 +502,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type","application/vnd.android.package-archive")
             self.send_header("Content-Disposition",f'attachment; filename="FamilyChat-{VERSION}.apk"')
             self.send_header("Content-Length",str(os.fstat(f.fileno()).st_size))
-            self.send_header("X-Content-Type-Options","nosniff")
+            self.send_security_headers()
             self.send_header("Cache-Control","no-store")
             self.end_headers()
             while True:
@@ -434,7 +515,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type",mime)
         self.send_header("Content-Length",str(len(content)))
-        self.send_header("X-Content-Type-Options","nosniff")
+        self.send_security_headers()
         self.send_header("Content-Security-Policy","default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         self.send_header("Cache-Control","no-store")
         self.end_headers()
@@ -473,7 +554,7 @@ class Handler(BaseHTTPRequestHandler):
             path=urlsplit(self.path).path
             if path in WEB_FILES and method=="GET": return self.web_file(path)
             if path=="/app" and method=="GET":
-                self.send_response(302); self.send_header("Location","/app/"); self.end_headers(); return
+                self.send_response(302); self.send_header("Location","/app/"); self.send_security_headers(); self.end_headers(); return
             if self.headers.get("X-FamilyChat-Web")=="1":
                 require(self.headers.get("Sec-Fetch-Site") in (None,"same-origin","none"),403,"Origem inválida")
             if path=="/download/familychat.apk" and method=="GET": return self.download()
@@ -485,9 +566,9 @@ class Handler(BaseHTTPRequestHandler):
             if path=="/v1/recover" and method=="POST":
                 data=self.body()
                 mail=email(data.get("email"))
-                require(allow("recover-global",30,60) and allow("recover:"+mail,5,900),429,"Aguarde antes de tentar novamente")
+                require(allow_persistent("recover-global",30,60) and allow_persistent("recover:"+mail,5,900) and allow_persistent("recover-ip:"+self.client_ip(),15,900),429,"Aguarde antes de tentar novamente")
                 code,pw=data.get("code"),data.get("password")
-                require(isinstance(code,str) and 1<=len(code)<=128 and isinstance(pw,str) and 10<=len(pw)<=128)
+                require(isinstance(code,str) and 1<=len(code)<=128 and isinstance(pw,str) and 6<=len(pw)<=128)
                 with db() as c:
                     c.execute("BEGIN IMMEDIATE")
                     row=c.execute("SELECT a.id,r.digest FROM accounts a JOIN recovery_codes r ON r.uid=a.id WHERE a.email=? AND r.expires>? AND a.id NOT IN (SELECT uid FROM disabled_accounts)",(mail,now())).fetchone()
@@ -499,11 +580,12 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/v1/register","/v1/login") and method=="POST":
                 data=self.body()
                 mail=email(data.get("email"))
-                require(allow("auth-global",60,60) and allow("auth:"+mail,8,900),429,"Aguarde antes de tentar novamente")
+                require(allow_persistent("auth-global",60,60) and allow_persistent("auth:"+mail,8,900) and allow_persistent("auth-ip:"+self.client_ip(),25,900),429,"Aguarde antes de tentar novamente")
                 pw=data.get("password")
                 require(isinstance(pw,str) and 1<=len(pw)<=128)
+                device_label=normalize_device_label(data.get("device"),self.headers.get("X-FamilyChat-Web")=="1",self.headers.get("User-Agent",""))
                 if path.endswith("register"):
-                    require(len(pw)>=10,400,"Use pelo menos 10 caracteres")
+                    require(len(pw)>=6,400,"Use pelo menos 6 caracteres")
                     name=data.get("name")
                     code=data.get("invite")
                     require(isinstance(name,str) and 1<=len(name.strip())<=50 and isinstance(code,str) and len(code)<=128)
@@ -517,7 +599,7 @@ class Handler(BaseHTTPRequestHandler):
                         if c.execute("SELECT 1 FROM admin_bootstrap WHERE email=?",(mail,)).fetchone():
                             c.execute("INSERT INTO administrators(uid) VALUES(?)",(uid,))
                         c.execute("DELETE FROM invites WHERE email=?",(mail,))
-                        result=issue(c,uid)
+                        result=issue(c,uid,device_label)
                 else:
                     with db() as c:
                         c.execute("BEGIN IMMEDIATE")
@@ -525,12 +607,14 @@ class Handler(BaseHTTPRequestHandler):
                         stored=row["password"] if row else "0"*32+":"+"0"*64
                         actual=password_hash(pw,stored.split(":")[0])
                         require(row is not None and hmac.compare_digest(stored,actual),401,"E-mail ou senha inválidos")
-                        result=issue(c,row["id"])
+                        result=issue(c,row["id"],device_label)
                 if self.headers.get("X-FamilyChat-Web")=="1":
                     self.web_cookie="__Secure-familychat="+result.pop("token")+"; Path=/v1; Secure; HttpOnly; SameSite=Strict; Max-Age=2592000"
                 return self.send_json(200,result)
             with db() as c:
                 uid=self.auth(c)
+                if path!="/v1/events":
+                    touch_session(c,digest(self.auth_token()),normalize_device_label(None,self.headers.get("X-FamilyChat-Web")=="1",self.headers.get("User-Agent","")))
             require(allow("api:"+str(uid),240,60),429,"Muitas solicitações")
             m_avatar=AVATAR_PATH.fullmatch(path) if method=="GET" else None
             if m_avatar is not None:
@@ -620,6 +704,34 @@ class Handler(BaseHTTPRequestHandler):
                 elif path=="/v1/push/unsubscribe" and method=="POST":
                     c.execute("DELETE FROM push_subscriptions WHERE endpoint=? AND session=?",(data.get("endpoint"),digest(self.auth_token())))
                     result={"ok":True}
+                elif path=="/v1/sessions" and method=="GET":
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    cur_digest=digest(self.auth_token())
+                    ts=now()
+                    default_lbl=normalize_device_label(None,self.headers.get("X-FamilyChat-Web")=="1",self.headers.get("User-Agent",""))
+                    c.execute("DELETE FROM sessions WHERE uid=? AND expires<=?",(uid,ts))
+                    c.execute("""INSERT OR IGNORE INTO session_meta(digest,label,created,last_seen)
+                        SELECT s.digest,CASE WHEN s.digest=? THEN ? ELSE 'Sessão anterior' END,MAX(0,s.expires-2592000),?
+                        FROM sessions s LEFT JOIN session_meta sm ON sm.digest=s.digest
+                        WHERE s.uid=? AND sm.digest IS NULL""",(cur_digest,default_lbl,ts,uid))
+                    rows=c.execute("""SELECT sm.sid AS id,sm.label,sm.created,sm.last_seen,s.expires,(s.digest=?) AS current
+                        FROM sessions s JOIN session_meta sm ON sm.digest=s.digest
+                        WHERE s.uid=? ORDER BY (s.digest=?) DESC,sm.last_seen DESC,sm.sid DESC""",(cur_digest,uid,cur_digest)).fetchall()
+                    result={"sessions":[{**dict(r),"current":bool(r["current"])} for r in rows]}
+                elif path=="/v1/sessions/revoke" and method=="POST":
+                    require(allow("sessions-revoke:"+str(uid),30,60),429,"Muitas solicitações")
+                    sid=integer(data.get("id"),1)
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    cur_digest=digest(self.auth_token())
+                    row=c.execute("""SELECT s.digest FROM sessions s JOIN session_meta sm ON sm.digest=s.digest
+                        WHERE sm.sid=? AND s.uid=? AND s.expires>?""",(sid,uid,now())).fetchone()
+                    require(row is not None,404,"Sessão não encontrada")
+                    require(not hmac.compare_digest(row["digest"],cur_digest),400,"Use Sair da conta para encerrar este aparelho")
+                    c.execute("DELETE FROM push_subscriptions WHERE session=?",(row["digest"],))
+                    c.execute("DELETE FROM sessions WHERE digest=? AND uid=?",(row["digest"],uid))
+                    result={"ok":True}
                 elif path=="/v1/sessions/revoke-others" and method=="POST":
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
@@ -627,8 +739,8 @@ class Handler(BaseHTTPRequestHandler):
                     result={"ok":True}
                 elif path=="/v1/password" and method=="POST":
                     old,new=data.get("current"),data.get("password")
-                    require(isinstance(old,str) and 1<=len(old)<=128 and isinstance(new,str) and 10<=len(new)<=128)
-                    require(allow("password:"+str(uid),5,900),429,"Aguarde antes de tentar novamente")
+                    require(isinstance(old,str) and 1<=len(old)<=128 and isinstance(new,str) and 6<=len(new)<=128)
+                    require(allow_persistent("password:"+str(uid),5,900),429,"Aguarde antes de tentar novamente")
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
                     stored=c.execute("SELECT password FROM accounts WHERE id=?",(uid,)).fetchone()[0]
@@ -638,6 +750,12 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("DELETE FROM recovery_codes WHERE uid=?",(uid,))
                     result={"ok":True}
                 elif path.startswith("/v1/admin/"):
+                    self.auth(c)
+                    require(is_admin(c,uid),403,"Acesso exclusivo do administrador")
+                    if path=="/v1/admin/invite" and method=="POST":
+                        require(allow_persistent("invite:"+str(uid),20,3600),429,"Aguarde antes de criar novos convites")
+                    elif path=="/v1/admin/recovery" and method=="POST":
+                        require(allow_persistent("recovery-issue:"+str(uid),10,3600),429,"Aguarde antes de gerar outro código")
                     if method=="POST": c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
                     require(is_admin(c,uid),403,"Acesso exclusivo do administrador")
@@ -650,7 +768,6 @@ class Handler(BaseHTTPRequestHandler):
                             FROM invites i LEFT JOIN invite_details d ON d.email=i.email
                             WHERE i.email NOT IN (SELECT email FROM admin_bootstrap) ORDER BY i.expires DESC""")]}
                     elif path=="/v1/admin/invite" and method=="POST":
-                        require(allow("invite:"+str(uid),20,3600),429,"Aguarde antes de criar novos convites")
                         mail=email(data.get("email"))
                         name=data.get("name")
                         require(isinstance(name,str) and 1<=len(name.strip())<=50,400,"Informe o nome")
@@ -662,7 +779,6 @@ class Handler(BaseHTTPRequestHandler):
                         result={"ok":True}
                     elif path=="/v1/admin/recovery" and method=="POST":
                         member=integer(data.get("id"),1)
-                        require(allow("recovery-issue:"+str(uid),10,3600),429,"Aguarde antes de gerar outro código")
                         require(not is_admin(c,member),403,"Recuperação do administrador exige o operador")
                         require(c.execute("SELECT 1 FROM accounts WHERE id=? AND id NOT IN (SELECT uid FROM disabled_accounts)",(member,)).fetchone() is not None,404)
                         result={"code":recovery_code(c,member),"expires":now()+3600}
