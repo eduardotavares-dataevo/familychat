@@ -45,6 +45,9 @@ public class MainActivity extends Activity {
     String searchTerm="";
     Runnable searchPending;
     long target=0, reply=0, loadedTarget=-1; String targetName="Família", lastJson="", replyAuthor="", replyPreviewText="";
+    boolean replyFromGroup=false;
+    JSONObject currentPinned=null;
+    LinearLayout pinnedBanner; TextView pinnedBannerAuthor,pinnedBannerPreview;
     boolean logged=false, busy=false, fetching=false; TextView status,replyBarAuthor,replyBarPreview; LinearLayout replyBar;
     boolean listing=false,listFetching=false;
     LinearLayout conversationRows;
@@ -138,21 +141,28 @@ public class MainActivity extends Activity {
         if(changed)chat();else updateTitle();
     }}
     void setReplyTarget(long mid,String author,String preview){
+        setReplyTarget(mid,author,preview,false);
+    }
+    void setReplyTarget(long mid,String author,String preview,boolean fromGroup){
         if(mid<=0){clearReplyTarget();return;}
         reply=mid;
+        replyFromGroup=fromGroup;
         replyAuthor=(author==null||author.trim().isEmpty())?"Mensagem":author.trim();
         replyPreviewText=preview==null?"":preview;
         updateReplyBar();
     }
     void setReplyFromMessage(JSONObject m,long uid){
+        setReplyFromMessage(m,uid,false);
+    }
+    void setReplyFromMessage(JSONObject m,long uid,boolean fromGroup){
         if(m==null||m.optBoolean("deleted",false))return;
         long mid=m.optLong("id",0);
         if(mid<=0)return;
         boolean own=m.optLong("sender")==uid;
-        setReplyTarget(mid,ChatPresentation.replyAuthorLabel(own,m.optString("sender_name","")),ChatPresentation.replySnippet(m.optString("media_kind",""),m.optString("body","")));
+        setReplyTarget(mid,ChatPresentation.quoteAuthorLabel(own,m.optString("sender_name",""),fromGroup),ChatPresentation.replySnippet(m.optString("media_kind",""),m.optString("body","")),fromGroup);
     }
     void clearReplyTarget(){
-        reply=0;replyAuthor="";replyPreviewText="";updateReplyBar();
+        reply=0;replyFromGroup=false;replyAuthor="";replyPreviewText="";updateReplyBar();
     }
     void updateReplyBar(){
         if(replyBar==null)return;
@@ -165,7 +175,7 @@ public class MainActivity extends Activity {
         }
     }
     void syncReplyWithHistory(JSONArray rows,long uid){
-        if(reply<=0||rows==null)return;
+        if(reply<=0||replyFromGroup||rows==null)return;
         for(int i=0;i<rows.length();i++){
             JSONObject m=rows.optJSONObject(i);
             if(m!=null&&m.optLong("id")==reply){
@@ -173,11 +183,27 @@ public class MainActivity extends Activity {
                     clearReplyTarget();
                     Toast.makeText(this,"A mensagem citada foi apagada",Toast.LENGTH_SHORT).show();
                 }else{
-                    setReplyFromMessage(m,uid);
+                    setReplyFromMessage(m,uid,false);
                 }
                 return;
             }
         }
+    }
+    void updatePinnedBanner(){
+        if(pinnedBanner==null)return;
+        if(currentPinned!=null&&currentPinned.optLong("id",0)>0){
+            long uid=Api.prefs(this).getLong("uid",0);
+            boolean own=currentPinned.optLong("sender",0)==uid;
+            pinnedBannerAuthor.setText(ChatPresentation.pinnedBannerTitle(own,currentPinned.optString("sender_name","")));
+            pinnedBannerPreview.setText(currentPinned.optString("preview",currentPinned.optString("body","")));
+            pinnedBanner.setVisibility(View.VISIBLE);
+        }else{
+            pinnedBanner.setVisibility(View.GONE);
+        }
+    }
+    void openGroupAnchor(long mid){
+        if(mid<=0||!logged)return;
+        target=0;targetName="Família";clearReplyTarget();chat();openSearchResult(mid);
     }
     void clearChatTransientState(){
         if(clearFlashHighlight!=null){main.removeCallbacks(clearFlashHighlight);clearFlashHighlight=null;}
@@ -191,6 +217,7 @@ public class MainActivity extends Activity {
     }
     void endLocalSession(){
         pendingRecord=false;choosingImage=false;savingImage=false;pendingSaveBytes=null;
+        currentPinned=null;pinnedBanner=null;pinnedBannerAuthor=null;pinnedBannerPreview=null;
         clearReplyTarget();
         clearChatTransientState();
         dismissDialogs();
@@ -199,7 +226,7 @@ public class MainActivity extends Activity {
         Api.clear(this);auth(false);
     }
     void auth(boolean register){
-        logged=false;listing=false;busy=false;messages=null;scroll=null;input=null;important=null;replyBar=null;replyBarAuthor=null;replyBarPreview=null;attachButton=null;micButton=null;sendButton=null;clearReplyTarget();historySnapshot=new JSONArray();listJson="";imageCache.evictAll();loadingImages.clear();pendingSaveBytes=null;savingImage=false;choosingImage=false;clearChatTransientState();stopAudio();page();root.setBackgroundColor(BG);
+        logged=false;listing=false;busy=false;messages=null;scroll=null;input=null;important=null;replyBar=null;replyBarAuthor=null;replyBarPreview=null;currentPinned=null;pinnedBanner=null;pinnedBannerAuthor=null;pinnedBannerPreview=null;attachButton=null;micButton=null;sendButton=null;clearReplyTarget();historySnapshot=new JSONArray();listJson="";imageCache.evictAll();loadingImages.clear();pendingSaveBytes=null;savingImage=false;choosingImage=false;clearChatTransientState();stopAudio();page();root.setBackgroundColor(BG);
         ScrollView loginScroll=new ScrollView(this);loginScroll.setFillViewport(true);LinearLayout form=vertical();form.setPadding(dp(16),0,dp(16),dp(16));loginScroll.addView(form);root.addView(loginScroll,new LinearLayout.LayoutParams(-1,0,1));
         ImageView logo=brandLogo();LinearLayout.LayoutParams logoParams=new LinearLayout.LayoutParams(dp(132),dp(132));logoParams.gravity=Gravity.CENTER_HORIZONTAL;logoParams.topMargin=dp(12);form.addView(logo,logoParams);
         TextView brand=text("FamilyChat",26);brand.setGravity(Gravity.CENTER);brand.setTypeface(null,Typeface.BOLD);brand.setTextColor(ACCENT);form.addView(brand);
@@ -308,7 +335,7 @@ public class MainActivity extends Activity {
         showTracked(dialog);
     }
     void chat(){
-        stopAudio();clearChatTransientState();clearSearchState();historyAnchor=0;jumpToAnchor=false;logged=true;listing=false;lastJson="";loadedTarget=-1;historySnapshot=new JSONArray();page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));top.setBackgroundColor(GREEN);
+        stopAudio();clearChatTransientState();clearSearchState();historyAnchor=0;jumpToAnchor=false;logged=true;listing=false;lastJson="";loadedTarget=-1;historySnapshot=new JSONArray();currentPinned=null;page();root.setBackgroundColor(CHAT_BG);top=new LinearLayout(this);top.setGravity(Gravity.CENTER_VERTICAL);top.setPadding(dp(8),dp(6),dp(8),dp(6));top.setBackgroundColor(GREEN);
         Button people=iconButton("‹","Conversas",GREEN);top.addView(people,new LinearLayout.LayoutParams(dp(48),dp(48)));
         View avatar=contactAvatar(target,targetName,20);top.addView(avatar,new LinearLayout.LayoutParams(dp(42),dp(42)));
         LinearLayout names=vertical();names.setPadding(dp(12),0,0,0);status=text("Família",19);status.setTextColor(Color.WHITE);status.setTypeface(null,Typeface.BOLD);names.addView(status);
@@ -316,6 +343,20 @@ public class MainActivity extends Activity {
         people.setOnClickListener(v->people());names.setOnClickListener(v->people());
         createSearchBar();
         recentMessages=button("↓ Voltar às mensagens recentes");recentMessages.setVisibility(View.GONE);root.addView(recentMessages);recentMessages.setOnClickListener(v->closeSearch());
+        pinnedBanner=new LinearLayout(this);pinnedBanner.setOrientation(LinearLayout.HORIZONTAL);pinnedBanner.setGravity(Gravity.CENTER_VERTICAL);pinnedBanner.setBackground(rounded(0xff1a2f35,10));pinnedBanner.setPadding(dp(8),dp(6),dp(4),dp(6));
+        LinearLayout.LayoutParams pblp=new LinearLayout.LayoutParams(-1,-2);pblp.setMargins(dp(8),dp(4),dp(8),dp(2));
+        View pinStripe=new View(this);pinStripe.setBackground(rounded(ACCENT,2));
+        LinearLayout.LayoutParams pslp=new LinearLayout.LayoutParams(dp(4),dp(36));pslp.rightMargin=dp(10);pinnedBanner.addView(pinStripe,pslp);
+        LinearLayout pinnedInfo=vertical();pinnedInfo.setPadding(0,dp(2),dp(6),dp(2));
+        pinnedBannerAuthor=text("",12);pinnedBannerAuthor.setTypeface(null,Typeface.BOLD);pinnedBannerAuthor.setTextColor(ACCENT);pinnedBannerAuthor.setSingleLine(true);pinnedBannerAuthor.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        pinnedBannerPreview=text("",13);pinnedBannerPreview.setTextColor(MUTED);pinnedBannerPreview.setMaxLines(2);pinnedBannerPreview.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        pinnedInfo.addView(pinnedBannerAuthor);pinnedInfo.addView(pinnedBannerPreview);
+        pinnedInfo.setOnClickListener(v->{if(currentPinned!=null&&currentPinned.optLong("id",0)>0)jumpToMessage(currentPinned.optLong("id",0));});
+        pinnedBanner.addView(pinnedInfo,new LinearLayout.LayoutParams(0,-2,1));
+        Button unpinBtn=iconButton("×","Desafixar aviso",Color.TRANSPARENT);unpinBtn.setTextColor(MUTED);
+        unpinBtn.setOnClickListener(v->confirmUnpinMessage());
+        pinnedBanner.addView(unpinBtn,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        pinnedBanner.setVisibility(View.GONE);root.addView(pinnedBanner,pblp);
         scroll=new ScrollView(this);scroll.setFillViewport(false);messages=vertical();messages.setPadding(dp(8),dp(6),dp(8),dp(6));scroll.addView(messages);root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         replyBar=new LinearLayout(this);replyBar.setOrientation(LinearLayout.HORIZONTAL);replyBar.setGravity(Gravity.CENTER_VERTICAL);replyBar.setBackground(rounded(0xff1a2f35,10));replyBar.setPadding(dp(8),dp(6),dp(4),dp(6));
         LinearLayout.LayoutParams rblp=new LinearLayout.LayoutParams(-1,-2);rblp.setMargins(dp(8),dp(4),dp(8),dp(2));
@@ -325,7 +366,7 @@ public class MainActivity extends Activity {
         replyBarAuthor=text("",13);replyBarAuthor.setTypeface(null,Typeface.BOLD);replyBarAuthor.setTextColor(ACCENT);replyBarAuthor.setSingleLine(true);replyBarAuthor.setEllipsize(android.text.TextUtils.TruncateAt.END);
         replyBarPreview=text("",13);replyBarPreview.setTextColor(MUTED);replyBarPreview.setMaxLines(2);replyBarPreview.setEllipsize(android.text.TextUtils.TruncateAt.END);
         replyInfo.addView(replyBarAuthor);replyInfo.addView(replyBarPreview);
-        replyInfo.setOnClickListener(v->{if(reply>0)jumpToMessage(reply);});
+        replyInfo.setOnClickListener(v->{if(reply>0){if(replyFromGroup)openGroupAnchor(reply);else jumpToMessage(reply);}});
         replyBar.addView(replyInfo,new LinearLayout.LayoutParams(0,-2,1));
         Button cancelReply=iconButton("×","Cancelar resposta",Color.TRANSPARENT);cancelReply.setTextColor(MUTED);
         cancelReply.setOnClickListener(v->clearReplyTarget());
@@ -458,7 +499,7 @@ public class MainActivity extends Activity {
     void people(){
         if(busy)return;
         if(input!=null){android.view.inputmethod.InputMethodManager keyboard=getSystemService(android.view.inputmethod.InputMethodManager.class);keyboard.hideSoftInputFromWindow(input.getWindowToken(),0);}
-        stopAudio();logged=true;listing=true;messages=null;scroll=null;input=null;important=null;replyBar=null;replyBarAuthor=null;replyBarPreview=null;clearReplyTarget();listJson="";page();root.setBackgroundColor(BG);
+        stopAudio();logged=true;listing=true;messages=null;scroll=null;input=null;important=null;replyBar=null;replyBarAuthor=null;replyBarPreview=null;currentPinned=null;pinnedBanner=null;pinnedBannerAuthor=null;pinnedBannerPreview=null;clearReplyTarget();listJson="";page();root.setBackgroundColor(BG);
         LinearLayout header=new LinearLayout(this);header.setPadding(dp(16),dp(8),dp(8),dp(8));header.setBackgroundColor(GREEN);header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams brandParams=new LinearLayout.LayoutParams(dp(46),dp(46));brandParams.rightMargin=dp(10);header.addView(brandLogo(),brandParams);
         TextView title=text("FamilyChat",24);title.setTextColor(Color.WHITE);title.setTypeface(null,Typeface.BOLD);header.addView(title,new LinearLayout.LayoutParams(0,dp(48),1));title.setGravity(Gravity.CENTER_VERTICAL);
@@ -1111,14 +1152,135 @@ public class MainActivity extends Activity {
                 if(playingMid==mid||loadingAudioMid==mid)stopAudio();
                 imageCache.remove(uid+":"+mid);
                 if(reply==mid)clearReplyTarget();
+                if(currentPinned!=null&&currentPinned.optLong("id",0)==mid){currentPinned=null;updatePinnedBanner();}
                 for(int i=0;i<historySnapshot.length();i++){
                     JSONObject row=historySnapshot.optJSONObject(i);
                     if(row!=null&&row.optLong("id")==mid){
-                        try{row.put("deleted",true);row.put("body","Mensagem apagada");row.put("important",0);row.put("media_kind",JSONObject.NULL);row.put("reactions",new JSONArray());}catch(Exception ignored){}
+                        try{row.put("deleted",true);row.put("body","Mensagem apagada");row.put("important",0);row.put("media_kind",JSONObject.NULL);row.put("reactions",new JSONArray());row.put("edited_at",JSONObject.NULL);row.put("forwarded",false);}catch(Exception ignored){}
                         break;
                     }
                 }
                 lastJson="";load();
+            });
+        }catch(Exception e){runOnUiThread(()->{if(e instanceof Api.Failure&&((Api.Failure)e).status==401)endLocalSession();else error(e);});}})).create());
+    }
+    void showEditMessageDialog(JSONObject m){
+        if(m==null||!logged||listing)return;
+        long mid=m.optLong("id",0);if(mid<=0)return;
+        long dest=target;long uid=Api.prefs(this).getLong("uid",0);String session=Api.token(this);
+        String mediaKind=m.optString("media_kind","");
+        boolean isImage="image".equals(mediaKind);
+        String initial=ChatPresentation.editableText(mediaKind,m.optString("body",""));
+        LinearLayout panel=vertical();panel.setPadding(dp(16),dp(8),dp(16),dp(8));
+        if(isImage){
+            TextView hint=text("Deixe em branco para remover a legenda da foto.",13);hint.setTextColor(MUTED);hint.setPadding(0,0,0,dp(6));panel.addView(hint);
+        }
+        EditText edit=new EditText(this);
+        edit.setHint(isImage?"Legenda (opcional)":"Mensagem");
+        edit.setText(initial);edit.setSelection(initial.length());
+        edit.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_MULTI_LINE|InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        edit.setMaxLines(5);edit.setMinHeight(dp(48));
+        edit.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4000)});
+        panel.addView(edit,new LinearLayout.LayoutParams(-1,-2));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle(isImage?"Editar legenda":"Editar mensagem").setView(panel).setNegativeButton("Cancelar",null).setPositiveButton("Salvar",null).create();
+        dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            String textVal=edit.getText().toString().trim();
+            if(!isImage&&textVal.isEmpty()){edit.setError("A mensagem não pode ficar vazia");return;}
+            v.setEnabled(false);
+            io.execute(()->{try{
+                JSONObject res=Api.callSession(this,"/v1/edit",Api.obj("id",mid,"body",textVal),session);
+                runOnUiThread(()->{
+                    dialog.dismiss();
+                    if(!logged||listing||target!=dest||!session.equals(Api.token(this)))return;
+                    String newBody=res.optString("body",textVal);
+                    Object newEdited=res.isNull("edited_at")?JSONObject.NULL:res.optLong("edited_at");
+                    for(int i=0;i<historySnapshot.length();i++){
+                        JSONObject row=historySnapshot.optJSONObject(i);
+                        if(row!=null&&row.optLong("id")==mid){
+                            try{row.put("body",newBody);row.put("edited_at",newEdited);}catch(Exception ignored){}
+                            if(reply==mid&&!replyFromGroup)setReplyFromMessage(row,uid,false);
+                            break;
+                        }
+                    }
+                    if(currentPinned!=null&&currentPinned.optLong("id",0)==mid){
+                        try{
+                            currentPinned.put("body",newBody);
+                            currentPinned.put("preview",ChatPresentation.replySnippet(currentPinned.optString("media_kind",""),newBody));
+                            currentPinned.put("edited_at",newEdited);
+                        }catch(Exception ignored){}
+                        updatePinnedBanner();
+                    }
+                    lastJson="";load();
+                });
+            }catch(Exception e){runOnUiThread(()->{v.setEnabled(true);if(e instanceof Api.Failure&&((Api.Failure)e).status==401)endLocalSession();else error(e);});}});
+        }));
+        showTracked(dialog);
+    }
+    void showForwardDialog(JSONObject m){
+        if(m==null||!logged||listing)return;
+        long mid=m.optLong("id",0);if(mid<=0)return;
+        long currentTarget=target;String session=Api.token(this);
+        io.execute(()->{try{
+            JSONArray peopleArr=Api.callSession(this,"/v1/people",null,session).getJSONArray("people");
+            runOnUiThread(()->{
+                if(!logged||listing||!session.equals(Api.token(this)))return;
+                ScrollView sc=new ScrollView(this);
+                LinearLayout panel=vertical();panel.setPadding(dp(16),dp(8),dp(16),dp(12));sc.addView(panel);
+                String preview=ChatPresentation.replySnippet(m.optString("media_kind",""),m.optString("body",""));
+                TextView prevView=text(preview,13);prevView.setTextColor(MUTED);prevView.setMaxLines(2);prevView.setEllipsize(android.text.TextUtils.TruncateAt.END);prevView.setPadding(0,0,0,dp(10));panel.addView(prevView);
+                final AlertDialog[] dlg=new AlertDialog[1];
+                java.util.ArrayList<long[]> targets=new java.util.ArrayList<>();
+                java.util.ArrayList<String> names=new java.util.ArrayList<>();
+                targets.add(new long[]{0L});names.add("Família");
+                for(int i=0;i<peopleArr.length();i++){
+                    JSONObject p=peopleArr.optJSONObject(i);if(p==null)continue;
+                    targets.add(new long[]{p.optLong("id")});names.add(p.optString("name",""));
+                }
+                for(int i=0;i<targets.size();i++){
+                    long destId=targets.get(i)[0];String destName=names.get(i);
+                    Button b=button(destName);b.setMinHeight(dp(48));b.setMinimumHeight(dp(48));
+                    LinearLayout.LayoutParams blp=new LinearLayout.LayoutParams(-1,-2);blp.bottomMargin=dp(6);
+                    panel.addView(b,blp);
+                    b.setOnClickListener(v->{
+                        if(dlg[0]!=null)dlg[0].dismiss();
+                        String cid=UUID.randomUUID().toString();
+                        io.execute(()->{try{
+                            Api.callSession(this,"/v1/forward",Api.obj("source_id",mid,"target",destId,"client_id",cid),session);
+                            runOnUiThread(()->{
+                                if(!logged||!session.equals(Api.token(this)))return;
+                                Toast.makeText(this,"Mensagem encaminhada para "+destName,Toast.LENGTH_SHORT).show();
+                                if(!listing&&target==destId&&destId==currentTarget){lastJson="";load();}
+                            });
+                        }catch(Exception e){runOnUiThread(()->{if(e instanceof Api.Failure&&((Api.Failure)e).status==401)endLocalSession();else error(e);});}});
+                    });
+                }
+                dlg[0]=new AlertDialog.Builder(this).setTitle("Encaminhar para").setView(sc).setNegativeButton("Cancelar",null).create();
+                showTracked(dlg[0]);
+            });
+        }catch(Exception e){runOnUiThread(()->{if(e instanceof Api.Failure&&((Api.Failure)e).status==401)endLocalSession();else error(e);});}});
+    }
+    void pinMessage(long mid){
+        if(!logged||listing||mid<=0)return;
+        long dest=target;String session=Api.token(this);
+        io.execute(()->{try{
+            JSONObject res=Api.callSession(this,"/v1/pin",Api.obj("id",mid),session);
+            JSONObject pinned=res.optJSONObject("pinned");
+            runOnUiThread(()->{
+                if(!logged||listing||target!=dest||!session.equals(Api.token(this)))return;
+                currentPinned=pinned;updatePinnedBanner();
+                Toast.makeText(this,"Mensagem fixada no topo",Toast.LENGTH_SHORT).show();
+            });
+        }catch(Exception e){runOnUiThread(()->{if(e instanceof Api.Failure&&((Api.Failure)e).status==401)endLocalSession();else error(e);});}});
+    }
+    void confirmUnpinMessage(){
+        if(!logged||listing||currentPinned==null)return;
+        long dest=target;long pinnedId=currentPinned.optLong("id",0);String session=Api.token(this);
+        showTracked(new AlertDialog.Builder(this).setTitle("Desafixar aviso?").setMessage("A mensagem continuará no histórico da conversa.").setNegativeButton("Cancelar",null).setPositiveButton("Desafixar",(d,w)->io.execute(()->{try{
+            JSONObject res=Api.callSession(this,"/v1/unpin",Api.obj("target",dest,"id",pinnedId),session);
+            JSONObject pinned=res.optJSONObject("pinned");
+            runOnUiThread(()->{
+                if(!logged||listing||target!=dest||!session.equals(Api.token(this)))return;
+                currentPinned=pinned;updatePinnedBanner();
             });
         }catch(Exception e){runOnUiThread(()->{if(e instanceof Api.Failure&&((Api.Failure)e).status==401)endLocalSession();else error(e);});}})).create());
     }
@@ -1165,6 +1327,24 @@ public class MainActivity extends Activity {
         }
         Button repBtn=button("Responder");repBtn.setMinHeight(dp(48));panel.addView(repBtn,new LinearLayout.LayoutParams(-1,-2));
         repBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();setReplyFromMessage(m,uid);if(input!=null)input.requestFocus();});
+        if(ChatPresentation.canReplyPrivately(target,own,false)){
+            Button privBtn=button("Responder no privado");privBtn.setMinHeight(dp(48));panel.addView(privBtn,new LinearLayout.LayoutParams(-1,-2));
+            privBtn.setOnClickListener(v->{
+                if(holder[0]!=null)holder[0].dismiss();
+                long senderId=m.optLong("sender",0);String senderName=m.optString("sender_name","Conversa");
+                if(senderId<=0||senderId==uid)return;
+                target=senderId;targetName=senderName;chat();setReplyFromMessage(m,uid,true);if(input!=null)input.requestFocus();
+            });
+        }
+        if(ChatPresentation.canEditMessage(own,false,m.optString("media_kind",""),m.optLong("created",0),System.currentTimeMillis()/1000L)){
+            Button editBtn=button("Editar");editBtn.setMinHeight(dp(48));panel.addView(editBtn,new LinearLayout.LayoutParams(-1,-2));
+            editBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();showEditMessageDialog(m);});
+        }
+        Button fwdBtn=button("Encaminhar");fwdBtn.setMinHeight(dp(48));panel.addView(fwdBtn,new LinearLayout.LayoutParams(-1,-2));
+        fwdBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();showForwardDialog(m);});
+        boolean isPinned=currentPinned!=null&&currentPinned.optLong("id",0)==mid;
+        Button pinBtn=button(isPinned?"Desafixar aviso":"Fixar no topo");pinBtn.setMinHeight(dp(48));panel.addView(pinBtn,new LinearLayout.LayoutParams(-1,-2));
+        pinBtn.setOnClickListener(v->{if(holder[0]!=null)holder[0].dismiss();if(isPinned)confirmUnpinMessage();else pinMessage(mid);});
         String copyable=ChatPresentation.copyableText(false,m.optString("media_kind",""),m.optString("body",""));
         if(!copyable.isEmpty()){
             Button copyBtn=button("Copiar");copyBtn.setMinHeight(dp(48));panel.addView(copyBtn,new LinearLayout.LayoutParams(-1,-2));
@@ -1193,8 +1373,10 @@ public class MainActivity extends Activity {
             try{JSONObject res=Api.callSession(this,"/v1/history",anchor==0?Api.obj("target",dest):Api.obj("target",dest,"anchor",anchor),session);
                 JSONArray latest=res.getJSONArray("messages");
                 boolean more=res.optBoolean("has_more",false);
+                JSONObject pinned=res.optJSONObject("pinned");
                 if(anchor==0)LocalHistory.put(this,session,uid,dest,latest);
                 runOnUiThread(()->{fetching=false;if(!logged||listing||!session.equals(Api.token(this)))return;if(scroll!=current||target!=dest||historyAnchor!=anchor){load();return;}
+                    currentPinned=pinned;updatePinnedBanner();
                     if(anchor==0){
                         boolean expanded=loadedTarget==dest&&historySnapshot.length()>0&&latest.length()>0&&historySnapshot.optJSONObject(0)!=null&&latest.optJSONObject(0)!=null&&historySnapshot.optJSONObject(0).optLong("id")<latest.optJSONObject(0).optLong("id");
                         historySnapshot=expanded?mergeHistoryWindow(historySnapshot,latest):latest;
@@ -1236,15 +1418,19 @@ public class MainActivity extends Activity {
             rowViewsByMid.put(mid,rowView);
             bubbleViewsByMid.put(mid,bubble);
             TextView label=text((own?"Você":m.optString("sender_name"))+(!deleted&&m.optInt("important")!=0?" • Importante":""),12);label.setTypeface(null,Typeface.BOLD);bubble.addView(label);
+            if(!deleted&&m.optBoolean("forwarded",false)){
+                TextView fwdTag=text("↪ Encaminhada",11);fwdTag.setTextColor(MUTED);fwdTag.setTypeface(null,Typeface.ITALIC);bubble.addView(fwdTag);
+            }
             if(!m.isNull("reply_preview")&&m.has("reply_preview")){
                 LinearLayout quoteBox=new LinearLayout(this);quoteBox.setOrientation(LinearLayout.HORIZONTAL);quoteBox.setBackground(rounded(0xff25433f,6));quoteBox.setPadding(dp(8),dp(6),dp(8),dp(6));
                 View qStripe=new View(this);qStripe.setBackgroundColor(ACCENT);
                 LinearLayout.LayoutParams qslp=new LinearLayout.LayoutParams(dp(3),-1);qslp.rightMargin=dp(8);quoteBox.addView(qStripe,qslp);
                 LinearLayout qContent=vertical();
+                boolean fromGroup=m.optBoolean("reply_from_group",false);
                 String replySenderName=m.isNull("reply_sender_name")?"":m.optString("reply_sender_name","");
                 if(!replySenderName.isEmpty()){
                     boolean replyOwn=!m.isNull("reply_sender")&&m.optLong("reply_sender")==uid;
-                    TextView qAuthor=text(ChatPresentation.replyAuthorLabel(replyOwn,replySenderName),12);qAuthor.setTypeface(null,Typeface.BOLD);qAuthor.setTextColor(ACCENT);qAuthor.setSingleLine(true);qAuthor.setEllipsize(android.text.TextUtils.TruncateAt.END);qAuthor.setMaxWidth(dp(248));
+                    TextView qAuthor=text(ChatPresentation.quoteAuthorLabel(replyOwn,replySenderName,fromGroup),12);qAuthor.setTypeface(null,Typeface.BOLD);qAuthor.setTextColor(ACCENT);qAuthor.setSingleLine(true);qAuthor.setEllipsize(android.text.TextUtils.TruncateAt.END);qAuthor.setMaxWidth(dp(248));
                     qContent.addView(qAuthor);
                 }
                 TextView qText=text(m.optString("reply_preview"),12);qText.setTextColor(MUTED);qText.setMaxWidth(dp(248));qText.setMaxLines(2);qText.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -1253,7 +1439,7 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams qblp=new LinearLayout.LayoutParams(-2,-2);qblp.topMargin=dp(4);qblp.bottomMargin=dp(4);
                 bubble.addView(quoteBox,qblp);
                 long replyId=m.optLong("reply",0);
-                if(replyId>0){quoteBox.setContentDescription("Ir para mensagem citada");quoteBox.setOnClickListener(v->jumpToMessage(replyId));}
+                if(replyId>0){quoteBox.setContentDescription("Ir para mensagem citada");quoteBox.setOnClickListener(v->{if(fromGroup)openGroupAnchor(replyId);else jumpToMessage(replyId);});}
             }
             if(deleted){
                 if(playingMid==mid||loadingAudioMid==mid)stopAudio();
@@ -1292,7 +1478,8 @@ public class MainActivity extends Activity {
             String time=new SimpleDateFormat("HH:mm",Locale.getDefault()).format(new Date(m.optLong("created")*1000));
             int recipients=m.optInt("recipients"),answered=m.optInt("replied");
             String receipt=own?(m.optInt("important")!=0&&recipients>0?" · "+answered+"/"+recipients+" respostas":answered>0?" · Respondida":m.optInt("seen")>=recipients&&m.optInt("seen")>0?" ✓✓":m.optInt("delivered")>=recipients&&m.optInt("delivered")>0?" ✓✓":" ✓"):"";
-            TextView stamp=text(time+receipt,11);stamp.setGravity(Gravity.END);stamp.setTextColor(own&&m.optInt("seen")>0?0xff74c9ff:MUTED);bubble.addView(stamp);
+            boolean edited=!m.isNull("edited_at")&&m.optLong("edited_at",0)>0;
+            TextView stamp=text(ChatPresentation.formatTimestampMeta(time,edited,receipt),11);stamp.setGravity(Gravity.END);stamp.setTextColor(own&&m.optInt("seen")>0?0xff74c9ff:MUTED);bubble.addView(stamp);
             bubble.setOnLongClickListener(v->{showMessageActions(m);return true;});
             if(!own){
                 if(m.optInt("important")!=0&&m.has("my_replied")&&m.optLong("my_replied")==0){Button answer=button("Responder");bubble.addView(answer);answer.setOnClickListener(v->{setReplyFromMessage(m,uid);if(input!=null)input.requestFocus();});}

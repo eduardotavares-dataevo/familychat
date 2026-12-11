@@ -22,8 +22,9 @@ from urllib.parse import urlsplit, parse_qs
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "1.3.0"
-VERSION_CODE = 130
+VERSION = "1.4.0"
+VERSION_CODE = 140
+EDIT_WINDOW_SECONDS = 900
 REACTION_EMOJIS = ("👍", "❤️", "😂", "😮", "😢", "🙏")
 REACTION_ORDER = {e: i for i, e in enumerate(REACTION_EMOJIS)}
 DELETED_BODY = "Mensagem apagada"
@@ -56,10 +57,14 @@ CREATE TABLE IF NOT EXISTS push_keys(id INTEGER PRIMARY KEY CHECK(id=1), pem TEX
 CREATE TABLE IF NOT EXISTS push_subscriptions(endpoint TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES sessions(digest) ON DELETE CASCADE, p256dh TEXT NOT NULL, auth TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS reactions(mid INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, uid INTEGER NOT NULL REFERENCES accounts(id), emoji TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(mid, uid));
 CREATE TABLE IF NOT EXISTS deleted_messages(mid INTEGER PRIMARY KEY REFERENCES messages(id), deleted_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS edited_messages(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, edited_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS forwarded_messages(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, source_mid INTEGER REFERENCES messages(id) ON DELETE SET NULL);
+CREATE TABLE IF NOT EXISTS pinned_messages(chat_a INTEGER NOT NULL, chat_b INTEGER NOT NULL, mid INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, pinned_by INTEGER NOT NULL REFERENCES accounts(id), pinned_at INTEGER NOT NULL, PRIMARY KEY(chat_a, chat_b));
 CREATE INDEX IF NOT EXISTS push_session ON push_subscriptions(session);
 CREATE INDEX IF NOT EXISTS message_target ON messages(target,id);
 CREATE INDEX IF NOT EXISTS receipt_user ON receipts(uid,mid);
 CREATE INDEX IF NOT EXISTS reaction_mid ON reactions(mid);
+CREATE INDEX IF NOT EXISTS pinned_mid ON pinned_messages(mid);
 """
 def valid_push_endpoint(endpoint):
     if not isinstance(endpoint,str) or len(endpoint)>2048 or any(ord(x)<33 for x in endpoint): return False
@@ -230,6 +235,34 @@ def require(ok,status=400,message="Dados inválidos"):
 def integer(value, minimum=0):
     require(type(value) is int and value>=minimum and value<2**63)
     return value
+def chat_key(uid,target):
+    return (0,0) if target==0 else (min(uid,target),max(uid,target))
+def pinned_for_chat(c,uid,target):
+    ca,cb=chat_key(uid,target)
+    row=c.execute("""SELECT pm.mid AS id,m.sender,a.name AS sender_name,m.body,
+        (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
+        em.edited_at,pm.pinned_by,pb.name AS pinned_by_name,pm.pinned_at
+        FROM pinned_messages pm
+        JOIN messages m ON m.id=pm.mid
+        JOIN accounts a ON a.id=m.sender
+        JOIN accounts pb ON pb.id=pm.pinned_by
+        LEFT JOIN edited_messages em ON em.mid=m.id
+        WHERE pm.chat_a=? AND pm.chat_b=?
+        AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=pm.mid)
+        AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts r WHERE r.mid=m.id AND r.uid=?))""",(ca,cb,uid,uid)).fetchone()
+    if row is None: return None
+    d=dict(row)
+    kind=d["media_kind"]
+    body=d["body"]
+    if kind=="image":
+        cap="" if (not body or body.strip() in ("","📷 Imagem","mídia")) else body.strip()
+        preview=("📷 "+cap[:158]) if cap else "📷 Imagem"
+    elif kind=="audio":
+        preview="🎤 Mensagem de voz"
+    else:
+        preview=body[:160]
+    d["preview"]=preview
+    return d
 def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,limit=None):
     if target==0:
         where="m.target=0 AND (m.sender=? OR r.uid=?)"
@@ -251,6 +284,8 @@ def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,lim
     rows=c.execute(f"""SELECT m.*,a.name AS sender_name,
       (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
       EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted,
+      em.edited_at AS edited_at,
+      EXISTS(SELECT 1 FROM forwarded_messages fm WHERE fm.mid=m.id) AS forwarded,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id) AS recipients,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND delivered>0) AS delivered,
       (SELECT COUNT(*) FROM receipts WHERE mid=m.id AND seen>0) AS seen,
@@ -258,6 +293,7 @@ def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,lim
       COALESCE(r.replied,0) AS my_replied,
       p.sender AS reply_sender,
       pa_acc.name AS reply_sender_name,
+      (p.id IS NOT NULL AND p.target=0 AND m.target!=0) AS reply_from_group,
       CASE
           WHEN p.id IS NULL THEN NULL
           WHEN EXISTS(SELECT 1 FROM deleted_messages pd WHERE pd.mid=p.id) THEN ?
@@ -266,6 +302,7 @@ def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,lim
           ELSE substr(p.body,1,160)
       END AS reply_preview
       FROM messages m JOIN accounts a ON a.id=m.sender LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
+      LEFT JOIN edited_messages em ON em.mid=m.id
       LEFT JOIN messages p ON p.id=m.reply AND (p.sender=? OR EXISTS(SELECT 1 FROM receipts pr WHERE pr.mid=p.id AND pr.uid=?))
       LEFT JOIN accounts pa_acc ON pa_acc.id=p.sender
       WHERE {where} ORDER BY m.id {order} LIMIT {limit}""",(DELETED_BODY,uid,uid,uid,*args)).fetchall()
@@ -273,6 +310,9 @@ def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,lim
     rx=reactions_for_messages(c,[item["id"] for item in items],uid)
     for item in items:
         item["deleted"]=bool(item["deleted"])
+        item["edited_at"]=None if item["deleted"] else item["edited_at"]
+        item["forwarded"]=False if item["deleted"] else bool(item["forwarded"])
+        item["reply_from_group"]=bool(item["reply_from_group"])
         item["reactions"]=rx.get(item["id"],[])
     return items
 def message_page(c,uid,target,anchor=None,before=None,page_size=100):
@@ -455,7 +495,8 @@ class Handler(BaseHTTPRequestHandler):
                         if rows or time.monotonic()>=deadline:
                             return self.send_json(200,{"events":[dict(r) for r in rows]})
                     with WAKE: WAKE.wait(timeout=min(1,max(0,deadline-time.monotonic())))
-            data=self.body(1500000 if path=="/v1/send" else 16384) if method=="POST" else {}
+            data=self.body(1500000 if path=="/v1/send" else 65536 if path=="/v1/edit" else 16384) if method=="POST" else {}
+            notify_new_mid=None
             with db() as c:
                 self.auth(c)
                 if path=="/v1/me" and method=="GET":
@@ -591,15 +632,15 @@ class Handler(BaseHTTPRequestHandler):
                     if before is not None:
                         before=integer(before,1)
                         msgs,has_more=message_page(c,uid,target,before=before,page_size=50)
-                        result={"messages":msgs,"has_more":has_more}
+                        result={"messages":msgs,"has_more":has_more,"pinned":pinned_for_chat(c,uid,target)}
                     elif anchor is None:
                         msgs,has_more=message_page(c,uid,target,page_size=100)
-                        result={"messages":msgs,"has_more":has_more}
+                        result={"messages":msgs,"has_more":has_more,"pinned":pinned_for_chat(c,uid,target)}
                     else:
                         anchor=integer(anchor,1)
                         older,has_more=message_page(c,uid,target,anchor=anchor,page_size=50)
                         require(older and older[-1]["id"]==anchor,404,"Mensagem indisponível nesta conversa")
-                        result={"messages":older+message_rows(c,uid,target,anchor=anchor,newer=True,limit=50),"has_more":has_more}
+                        result={"messages":older+message_rows(c,uid,target,anchor=anchor,newer=True,limit=50),"has_more":has_more,"pinned":pinned_for_chat(c,uid,target)}
                 elif path=="/v1/react" and method=="POST":
                     require(allow("react:"+str(uid),120,60),429,"Muitas solicitações")
                     mid=integer(data.get("id"),1)
@@ -638,7 +679,114 @@ class Handler(BaseHTTPRequestHandler):
                         c.execute("UPDATE receipts SET delivered=MAX(delivered,?),seen=MAX(seen,?) WHERE mid=?",(ts,ts,mid))
                         c.execute("DELETE FROM attachments WHERE mid=?",(mid,))
                         c.execute("DELETE FROM reactions WHERE mid=?",(mid,))
+                        c.execute("DELETE FROM edited_messages WHERE mid=?",(mid,))
+                        c.execute("DELETE FROM pinned_messages WHERE mid=?",(mid,))
                     result={"ok":True,"id":mid,"deleted":True}
+                elif path=="/v1/edit" and method=="POST":
+                    require(allow("edit:"+str(uid),40,60),429,"Muitas solicitações")
+                    mid=integer(data.get("id"),1)
+                    body=data.get("body")
+                    require(isinstance(body,str),400,"Dados inválidos")
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    msg=c.execute("""SELECT m.id,m.sender,m.body,m.created,
+                        (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
+                        EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted,
+                        em.edited_at
+                        FROM messages m LEFT JOIN edited_messages em ON em.mid=m.id
+                        WHERE m.id=? AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts r WHERE r.mid=m.id AND r.uid=?))""",(mid,uid,uid)).fetchone()
+                    require(msg is not None,404,"Mensagem não encontrada")
+                    require(msg["sender"]==uid,403,"Você só pode editar suas próprias mensagens")
+                    require(not msg["deleted"],409,"Mensagem apagada")
+                    require(msg["media_kind"]!="audio",400,"Mensagens de voz não podem ser editadas")
+                    cleaned=body.strip()
+                    require(len(cleaned)<=4000,400,"Limite de 4000 caracteres")
+                    if msg["media_kind"] is None:
+                        require(len(cleaned)>=1,400,"A mensagem não pode ficar vazia")
+                        new_body=cleaned
+                    else:
+                        new_body=cleaned or "📷 Imagem"
+                    ts=now()
+                    require(ts-msg["created"]<=EDIT_WINDOW_SECONDS,409,"Prazo de 15 minutos para edição expirado")
+                    if new_body!=msg["body"]:
+                        c.execute("UPDATE messages SET body=? WHERE id=?",(new_body,mid))
+                        c.execute("INSERT INTO edited_messages(mid,edited_at) VALUES(?,?) ON CONFLICT(mid) DO UPDATE SET edited_at=excluded.edited_at",(mid,ts))
+                        edited_at=ts
+                    else:
+                        edited_at=msg["edited_at"]
+                    result={"ok":True,"id":mid,"body":new_body,"edited_at":edited_at}
+                elif path=="/v1/forward" and method=="POST":
+                    require(allow("send:"+str(uid),40,60),429,"Muitas mensagens")
+                    source_id=integer(data.get("source_id"),1)
+                    target=integer(data.get("target"))
+                    client=data.get("client_id")
+                    require(target!=uid and isinstance(client,str) and 8<=len(client)<=64)
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    previous=c.execute("""SELECT m.id,m.target,m.important,m.reply,fm.source_mid
+                        FROM messages m LEFT JOIN forwarded_messages fm ON fm.mid=m.id
+                        WHERE m.sender=? AND m.client_id=?""",(uid,client)).fetchone()
+                    if previous is not None:
+                        require(previous["source_mid"] is not None and previous["source_mid"]==source_id and previous["target"]==target and previous["reply"] is None and previous["important"]==0,409,"Identificador de envio já utilizado")
+                        return self.send_json(200,{"id":previous["id"]})
+                    src=c.execute("""SELECT m.id,m.body,a.kind,a.content,
+                        EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
+                        FROM messages m LEFT JOIN attachments a ON a.mid=m.id
+                        WHERE m.id=? AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts r WHERE r.mid=m.id AND r.uid=?))""",(source_id,uid,uid)).fetchone()
+                    require(src is not None,404,"Mensagem indisponível")
+                    require(not src["deleted"],409,"Mensagem apagada")
+                    recipients=[r[0] for r in c.execute("SELECT id FROM accounts WHERE id!=? AND (?=0 OR id=?) AND id NOT IN (SELECT uid FROM disabled_accounts)",(uid,target,target))]
+                    require(bool(recipients),404,"Nenhum destinatário")
+                    if src["kind"] is not None:
+                        used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
+                        require(used+len(src["content"])<=128*1048576,413,"Armazenamento de mídias cheio")
+                    new_mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,0,NULL,?,?)",(uid,target,src["body"],now(),client)).lastrowid
+                    if src["kind"] is not None:
+                        c.execute("INSERT INTO attachments VALUES(?,?,?)",(new_mid,src["kind"],src["content"]))
+                    c.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)",[(new_mid,r) for r in recipients])
+                    c.execute("INSERT INTO forwarded_messages(mid,source_mid) VALUES(?,?)",(new_mid,source_id))
+                    result={"id":new_mid}
+                    notify_new_mid=new_mid
+                elif path=="/v1/pin" and method=="POST":
+                    require(allow("pin:"+str(uid),40,60),429,"Muitas solicitações")
+                    mid=integer(data.get("id"),1)
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    msg=c.execute("""SELECT m.id,m.sender,m.target,EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
+                        FROM messages m WHERE m.id=? AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts r WHERE r.mid=m.id AND r.uid=?))""",(mid,uid,uid)).fetchone()
+                    require(msg is not None,404,"Mensagem indisponível")
+                    require(not msg["deleted"],409,"Mensagem apagada")
+                    if msg["target"]==0:
+                        ca,cb,caller_target=0,0,0
+                    else:
+                        ca,cb=min(msg["sender"],msg["target"]),max(msg["sender"],msg["target"])
+                        caller_target=msg["target"] if msg["sender"]==uid else msg["sender"]
+                    c.execute("INSERT INTO pinned_messages(chat_a,chat_b,mid,pinned_by,pinned_at) VALUES(?,?,?,?,?) ON CONFLICT(chat_a,chat_b) DO UPDATE SET mid=excluded.mid,pinned_by=excluded.pinned_by,pinned_at=excluded.pinned_at",(ca,cb,mid,uid,now()))
+                    result={"ok":True,"pinned":pinned_for_chat(c,uid,caller_target)}
+                elif path=="/v1/unpin" and method=="POST":
+                    require(allow("pin:"+str(uid),40,60),429,"Muitas solicitações")
+                    target=integer(data.get("target"))
+                    require(target!=uid)
+                    expected_mid=data.get("id")
+                    if expected_mid is not None: expected_mid=integer(expected_mid,1)
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    if target:
+                        require(c.execute("SELECT id FROM accounts WHERE id=?",(target,)).fetchone() is not None,404,"Contato não encontrado")
+                    ca,cb=chat_key(uid,target)
+                    pm=c.execute("""SELECT pm.mid,
+                        EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=pm.mid) AS deleted,
+                        EXISTS(SELECT 1 FROM messages m WHERE m.id=pm.mid AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts r WHERE r.mid=m.id AND r.uid=?))) AS accessible
+                        FROM pinned_messages pm WHERE pm.chat_a=? AND pm.chat_b=?""",(uid,uid,ca,cb)).fetchone()
+                    if pm is None:
+                        result={"ok":True,"pinned":None}
+                    else:
+                        require(not pm["deleted"] and pm["accessible"],404,"Nenhuma mensagem fixada")
+                        if expected_mid is not None and pm["mid"]!=expected_mid:
+                            result={"ok":True,"pinned":pinned_for_chat(c,uid,target)}
+                        else:
+                            c.execute("DELETE FROM pinned_messages WHERE chat_a=? AND chat_b=?",(ca,cb))
+                            result={"ok":True,"pinned":None}
                 elif path=="/v1/ack" and method=="POST":
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
@@ -688,9 +836,11 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
                     previous=c.execute("""SELECT m.id,m.target,m.body,m.important,m.reply,a.kind,a.content,
-                        EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
+                        EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted,
+                        EXISTS(SELECT 1 FROM forwarded_messages fm WHERE fm.mid=m.id) AS is_forwarded
                         FROM messages m LEFT JOIN attachments a ON a.mid=m.id WHERE m.sender=? AND m.client_id=?""",(uid,client)).fetchone()
                     if previous is not None:
+                        require(not previous["is_forwarded"],409,"Identificador de envio já utilizado")
                         if previous["deleted"]:
                             require((previous["target"],previous["reply"])==(target,reply),409,"Identificador de envio já utilizado")
                             return self.send_json(200,{"id":previous["id"]})
@@ -700,6 +850,7 @@ class Handler(BaseHTTPRequestHandler):
                     recipients=[r[0] for r in c.execute("SELECT id FROM accounts WHERE id!=? AND (?=0 OR id=?) AND id NOT IN (SELECT uid FROM disabled_accounts)",(uid,target,target))]
                     require(bool(recipients),404,"Nenhum destinatário")
                     parent=None
+                    same_chat=False
                     if reply is not None:
                         parent=c.execute("""SELECT m.sender,m.target,m.important,r.uid AS receipt_uid,r.replied,
                             EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted
@@ -708,10 +859,17 @@ class Handler(BaseHTTPRequestHandler):
                             (target==0 and parent["target"]==0) or
                             (target!=0 and ((parent["sender"]==uid and parent["target"]==target) or (parent["sender"]==target and parent["target"]==uid)))
                         ))
-                        require(parent is not None and (parent["sender"]==uid or parent["receipt_uid"] is not None) and same_chat,403,"Resposta inválida")
+                        private_from_group=(
+                            parent is not None
+                            and target!=0
+                            and parent["target"]==0
+                            and parent["sender"]==target
+                            and parent["receipt_uid"] is not None
+                        )
+                        require(parent is not None and (parent["sender"]==uid or parent["receipt_uid"] is not None) and (same_chat or private_from_group),403,"Resposta inválida")
                         require(not parent["deleted"],409,"A mensagem citada foi apagada")
                     if quick:
-                        require(reply is not None and parent["sender"]!=uid and parent["receipt_uid"] is not None and parent["important"]==1 and not important and kind is None and body.strip() in ("Estou bem 👍","OK 👍","Já vou","Estou ocupado"),400,"Resposta rápida inválida")
+                        require(same_chat and reply is not None and parent["sender"]!=uid and parent["receipt_uid"] is not None and parent["important"]==1 and not important and kind is None and body.strip() in ("Estou bem 👍","OK 👍","Já vou","Estou ocupado"),400,"Resposta rápida inválida")
                     if quick: require(parent["replied"]==0,409,"Este pedido já foi respondido")
                     if attachment is not None:
                         used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
@@ -729,9 +887,9 @@ class Handler(BaseHTTPRequestHandler):
                         self.web_cookie="__Secure-familychat=; Path=/v1; Secure; HttpOnly; SameSite=Strict; Max-Age=0"
                     result={"ok":True}
                 else: raise Problem(404,"Rota não encontrada")
-            if path=="/v1/send":
+            if path=="/v1/send" or notify_new_mid is not None:
                 with WAKE: WAKE.notify_all()
-                try: PUSH_QUEUE.put_nowait(result["id"])
+                try: PUSH_QUEUE.put_nowait(notify_new_mid if notify_new_mid is not None else result["id"])
                 except queue.Full: pass
             self.send_json(200,result)
         except Problem as e: self.send_json(e.status,{"error":e.message})

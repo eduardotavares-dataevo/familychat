@@ -79,6 +79,30 @@ public final class ChatPresentationTest {
         expect(ChatPresentation.swipeTranslation(64f,64f,84f)==64f);
         expect(ChatPresentation.swipeTranslation(84f,64f,84f)==69f);
         expect(ChatPresentation.swipeTranslation(400f,64f,84f)==84f);
-        System.out.println("ChatPresentation: 73 assertions passed");
+        expect(ChatPresentation.EDIT_WINDOW_SECONDS==900L);
+        expect(ChatPresentation.canEditMessage(true,false,"",1000L,1000L));
+        expect(ChatPresentation.canEditMessage(true,false,"",1000L,1900L));
+        expect(!ChatPresentation.canEditMessage(true,false,"",1000L,1901L));
+        expect(ChatPresentation.canEditMessage(true,false,"image",1000L,1500L));
+        expect(!ChatPresentation.canEditMessage(true,false,"audio",1000L,1100L));
+        expect(!ChatPresentation.canEditMessage(false,false,"",1000L,1100L));
+        expect(!ChatPresentation.canEditMessage(true,true,"",1000L,1100L));
+        expect(ChatPresentation.editableText("image","📷 Imagem").isEmpty());
+        expect(ChatPresentation.editableText("image","Legenda").equals("Legenda"));
+        expect(ChatPresentation.editableText("","Oi").equals("Oi"));
+        expect(ChatPresentation.editableText("",null).isEmpty());
+        expect(ChatPresentation.canReplyPrivately(0L,false,false));
+        expect(!ChatPresentation.canReplyPrivately(0L,true,false));
+        expect(!ChatPresentation.canReplyPrivately(0L,false,true));
+        expect(!ChatPresentation.canReplyPrivately(2L,false,false));
+        expect(ChatPresentation.quoteAuthorLabel(false,"Ana",true).equals("Família · Ana"));
+        expect(ChatPresentation.quoteAuthorLabel(false,"Ana",false).equals("Ana"));
+        expect(ChatPresentation.quoteAuthorLabel(true,"Ana",false).equals("Você"));
+        expect(ChatPresentation.pinnedBannerTitle(true,"Ana").equals("📌 Fixada · Você"));
+        expect(ChatPresentation.pinnedBannerTitle(false,"Ana").equals("📌 Fixada · Ana"));
+        expect(ChatPresentation.formatTimestampMeta("10:30",false," ✓✓").equals("10:30 ✓✓"));
+        expect(ChatPresentation.formatTimestampMeta("10:30",true," ✓✓").equals("10:30 · editada ✓✓"));
+        expect(ChatPresentation.formatTimestampMeta("10:30",true,"").equals("10:30 · editada"));
+        System.out.println("ChatPresentation: 97 assertions passed");
     }
 }

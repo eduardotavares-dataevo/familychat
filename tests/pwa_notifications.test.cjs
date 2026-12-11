@@ -61,8 +61,8 @@ test('browsers without Badging API still show the system notification',async()=>
   assert.deepEqual(w.messages,['familychat-push']);
 });
 
-test('service worker uses shell cache version 130',()=>{
-  assert.match(source,/const CACHE='familychat-shell-130';/);
+test('service worker uses shell cache version 140',()=>{
+  assert.match(source,/const CACHE='familychat-shell-140';/);
 });
 
 test('PWA assets satisfy strict CSP without inline styles, scripts or unsafe DOM sinks',()=>{
@@ -71,7 +71,7 @@ test('PWA assets satisfy strict CSP without inline styles, scripts or unsafe DOM
   const appJs=fs.readFileSync(path.join(webDir,'app.js'),'utf8');
   const appHtml=fs.readFileSync(path.join(webDir,'app.html'),'utf8');
   const indexHtml=fs.readFileSync(path.join(webDir,'index.html'),'utf8');
-  assert.doesNotMatch(appJs,/\.style\b|innerHTML|outerHTML|insertAdjacentHTML|\beval\s*\(|new\s+Function\b/);
+  assert.doesNotMatch(appJs,/\.style\b|setAttribute\s*\(\s*['"]style['"]|innerHTML|outerHTML|insertAdjacentHTML|\beval\s*\(|new\s+Function\b/);
   assert.doesNotMatch(appHtml,/\bstyle\s*=|\bon[a-z]+\s*=|<style\b|<script(?![^>]*\bsrc=)/i);
   assert.doesNotMatch(indexHtml,/\bstyle\s*=|\bon[a-z]+\s*=|<style\b|<script(?![^>]*\bsrc=)/i);
 });

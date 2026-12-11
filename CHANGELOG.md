@@ -2,6 +2,20 @@
 
 Este histórico resume as melhorias e correções de cada versão publicada. Os detalhes técnicos de testes e implantação estão em [docs/OPERACAO.md](docs/OPERACAO.md).
 
+## [1.4.0] - 2026-12-11
+
+- **Novidades (Controle de mensagens — Android e PWA):**
+  - **Editar mensagem (até 15 minutos):** o autor pode corrigir o texto de suas próprias mensagens ou a legenda de suas fotos em até 15 minutos após o envio, exibindo o selo discreto `· editada` e atualizando automaticamente citações, busca, lista de conversas, banner de aviso fixado e legenda no visualizador de fotos. Mensagens de voz permanecem não editáveis.
+  - **Encaminhar mensagem (texto, foto e áudio):** qualquer mensagem não apagada pode ser encaminhada pelo menu de ações para o grupo **Família** ou para outro integrante ativo, exibindo o selo `↪ Encaminhada` sem revelar o remetente original. Em fotos e áudios, a cópia é feita diretamente no servidor (sem precisar baixar e reenviar o arquivo), garantindo que apagar a mensagem original não quebre a mídia encaminhada.
+  - **Fixar aviso no topo da conversa:** tanto no grupo **Família** quanto nas conversas individuais, é possível fixar uma mensagem importante em um banner compacto no topo da tela (com autor, prévia, salto direto ao clicar e opção para desafixar). Se a mensagem fixada for editada, o banner atualiza; se for apagada, o banner some automaticamente.
+  - **Responder mensagem do grupo no privado:** no menu de ações de uma mensagem recebida no grupo **Família**, a opção **Responder no privado** abre diretamente a conversa individual com o autor já vinculada à mensagem do grupo (`Família · <autor>`). Ao tocar nessa citação na conversa privada, o app leva de volta à mensagem original no grupo.
+- **Segurança, compatibilidade e melhorias:**
+  - Esquema SQLite evoluído apenas com três tabelas satélite idempotentes (`edited_messages`, `forwarded_messages` e `pinned_messages`), sem `ALTER TABLE` em tabelas existentes, preservando compatibilidade com clientes anteriores e reversão segura para a 1.3.0.
+  - Barreira histórica de novos membros no grupo preservada também para avisos fixados, encaminhamentos e respostas do grupo no privado; validações estritas no servidor contra citações cruzadas indevidas, limite de 15 minutos, cota de mídia e idempotência de `client_id`.
+  - Mantida a política CSP estrita no PWA (zero estilos/scripts inline ou `innerHTML`), a atualização incremental sem piscar fotos/cortar áudios (inclusive refletindo legenda editada ao abrir a foto) e zero novas permissões no Android.
+- **Validação:** 27 testes Python (incluindo edição, encaminhamento com independência de mídia, aviso fixado com barreira histórica, resposta do grupo no privado e verificação de backup/chaves estrangeiras), testes do Service Worker (`familychat-shell-140`) e auditoria estática de CSP estrita, 125 verificações Java puras (`ReminderPolicyTest`, `SyncPolicyTest`, `ChatPresentationTest`), sintaxe JavaScript, validação ponta a ponta no navegador com banco isolado sob CSP estrita (edição de texto e foto, encaminhamento de mídia após deleção do original, fixar/desafixar/barreira histórica, resposta do grupo no privado e regressões de reações/swipe/guarda de borda, 0 erros JS/CSP/HTTP 500), compilação e lint de release (0 erros); APK assinado com o certificado original, backup pré-publicação verificado e todos os arquivos publicados conferidos byte a byte via HTTPS.
+- **Limitações e pendências:** validação física em iPhone/Safari e Android (controle de mensagens, deslizar para responder, reações, exclusão, paginação, zoom, salvar fotos, gravação M4A, Web Push, emblema e cartão central) pendente; criptografia ponta a ponta ainda não implementada.
+
 ## [1.3.0] - 2026-12-09
 
 - **Novidades (Responder qualquer mensagem — estilo WhatsApp no Android e no PWA):**

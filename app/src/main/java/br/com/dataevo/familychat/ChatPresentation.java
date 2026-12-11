@@ -9,6 +9,29 @@ final class ChatPresentation {
     static final String[] REACTION_EMOJIS={"👍","❤️","😂","😮","😢","🙏"};
     static final String[] REACTION_LABELS={"Curtir","Amei","Rir","Surpresa","Triste","Obrigado"};
     static final int MAX_HISTORY_MESSAGES=500;
+    public static final long EDIT_WINDOW_SECONDS=900L;
+    static boolean canEditMessage(boolean own,boolean deleted,String mediaKind,long createdEpochSec,long nowEpochSec){
+        return own&&!deleted&&!"audio".equals(mediaKind)&&createdEpochSec>0L&&(nowEpochSec-createdEpochSec)<=EDIT_WINDOW_SECONDS;
+    }
+    static String editableText(String mediaKind,String body){
+        if("image".equals(mediaKind))return imageCaption(body);
+        return body==null?"":body;
+    }
+    static boolean canReplyPrivately(long chatTarget,boolean own,boolean deleted){
+        return chatTarget==0L&&!own&&!deleted;
+    }
+    static String quoteAuthorLabel(boolean own,String senderName,boolean fromGroup){
+        String base=replyAuthorLabel(own,senderName);
+        return fromGroup?"Família · "+base:base;
+    }
+    static String pinnedBannerTitle(boolean own,String senderName){
+        return "📌 Fixada · "+replyAuthorLabel(own,senderName);
+    }
+    static String formatTimestampMeta(String time,boolean edited,String receipt){
+        String t=time==null?"":time;
+        String r=receipt==null?"":receipt;
+        return t+(edited?" · editada":"")+r;
+    }
     static String normalizeReaction(String emoji){
         if(emoji==null)return "";
         String clean=emoji.trim();

@@ -720,4 +720,195 @@ class FamilyChatTest(unittest.TestCase):
         self.assertEqual(self.call("/v1/send",{"target":b,"body":"Complemento privado","reply":priv_orig["id"],"client_id":"rep-priv-self-1"},ta),(200,{"id":priv_self["id"]}))
         self.assertEqual(self.call("/v1/send",{"target":b,"body":"Outro texto","reply":priv_orig["id"],"client_id":"rep-priv-self-1"},ta)[0],409)
 
+    def test_edit_message_window_captions_search_quotes_and_access(self):
+        import base64
+        a,ta=self.account("ed-a@example.com","Ana")
+        b,tb=self.account("ed-b@example.com","Bruno")
+        c,tc=self.account("ed-c@example.com","Carla")
+        # Texto puro + no-op não marca edited_at
+        st,r=self.call("/v1/send",{"target":b,"body":"Original","client_id":"ed-txt-001"},ta)
+        self.assertEqual(st,200); mid=r["id"]
+        st,noop=self.call("/v1/edit",{"id":mid,"body":"  Original  "},ta)
+        self.assertEqual(st,200); self.assertIsNone(noop["edited_at"])
+        # Edição real + reflexo em history, search, reply_preview, pinned e conversations
+        self.assertEqual(self.call("/v1/pin",{"id":mid},ta)[0],200)
+        st,rep=self.call("/v1/send",{"target":a,"body":"Citando","reply":mid,"client_id":"ed-rep-001"},tb)
+        self.assertEqual(st,200)
+        st,ed=self.call("/v1/edit",{"id":mid,"body":"Corrigida agora"},ta)
+        self.assertEqual(st,200); self.assertEqual(ed["body"],"Corrigida agora"); self.assertIsNotNone(ed["edited_at"])
+        hist=self.call("/v1/history",{"target":b},ta)[1]
+        m0=next(x for x in hist["messages"] if x["id"]==mid)
+        m1=next(x for x in hist["messages"] if x["id"]==rep["id"])
+        self.assertEqual(m0["body"],"Corrigida agora"); self.assertEqual(m0["edited_at"],ed["edited_at"])
+        self.assertEqual(m1["reply_preview"],"Corrigida agora")
+        self.assertEqual(hist["pinned"]["body"],"Corrigida agora")
+        self.assertEqual(hist["pinned"]["preview"],"Corrigida agora")
+        self.assertEqual(len(self.call("/v1/search",{"target":b,"query":"Corrigida"},ta)[1]["messages"]),1)
+        self.assertEqual(len(self.call("/v1/search",{"target":b,"query":"Original"},ta)[1]["messages"]),0)
+        # 4000 chars UTF-8 (multibyte > 16KB no JSON) não pode retornar 413
+        big="é"*4000
+        st,ed_big=self.call("/v1/edit",{"id":mid,"body":big},ta)
+        self.assertEqual(st,200); self.assertEqual(len(ed_big["body"]),4000)
+        # Texto vazio -> 400; >4000 -> 400
+        self.assertEqual(self.call("/v1/edit",{"id":mid,"body":"   "},ta)[0],400)
+        self.assertEqual(self.call("/v1/edit",{"id":mid,"body":"a"*4001},ta)[0],400)
+        # Acesso: destinatário 403, terceiro 404
+        self.assertEqual(self.call("/v1/edit",{"id":mid,"body":"Hack"},tb)[0],403)
+        self.assertEqual(self.call("/v1/edit",{"id":mid,"body":"Hack"},tc)[0],404)
+        # Imagem: editar legenda e limpar para "📷 Imagem"
+        jpg=base64.b64encode(b"\xff\xd8\xff\xe0test\xff\xd9").decode()
+        st,img=self.call("/v1/send",{"target":b,"body":"","caption":"Legenda 1","media_kind":"image","media":jpg,"client_id":"ed-img-001"},ta)
+        self.assertEqual(st,200); img_id=img["id"]
+        st,ed_img=self.call("/v1/edit",{"id":img_id,"body":"Legenda nova"},ta)
+        self.assertEqual(st,200); self.assertEqual(ed_img["body"],"Legenda nova")
+        st,ed_clr=self.call("/v1/edit",{"id":img_id,"body":"   "},ta)
+        self.assertEqual(st,200); self.assertEqual(ed_clr["body"],"📷 Imagem")
+        # Conversas reflete última edição
+        convs=self.call("/v1/conversations",token=tb)[1]["conversations"]
+        conv_a=next(x for x in convs if x["id"]==a)
+        self.assertEqual(conv_a["last"]["body"],"📷 Imagem")
+        # Áudio não pode ser editado -> 400
+        m4a=base64.b64encode(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00").decode()
+        st,aud=self.call("/v1/send",{"target":b,"body":"🎤 Mensagem de voz","media_kind":"audio","media":m4a,"client_id":"ed-aud-001"},ta)
+        self.assertEqual(st,200)
+        self.assertEqual(self.call("/v1/edit",{"id":aud["id"],"body":"Tentativa"},ta)[0],400)
+        # Janela expirada (>900s) -> 409
+        with server.db() as conn:
+            conn.execute("UPDATE messages SET created=? WHERE id=?",(server.now()-901,mid))
+        self.assertEqual(self.call("/v1/edit",{"id":mid,"body":"Tarde demais"},ta)[0],409)
+        # Mensagem apagada -> 409
+        self.assertEqual(self.call("/v1/delete",{"id":img_id},ta)[0],200)
+        self.assertEqual(self.call("/v1/edit",{"id":img_id,"body":"Depois de apagar"},ta)[0],409)
+
+    def test_forward_text_image_audio_isolation_delete_independence_and_idempotency(self):
+        import base64
+        a,ta=self.account("fw-a@example.com","Ana")
+        b,tb=self.account("fw-b@example.com","Bruno")
+        c,tc=self.account("fw-c@example.com","Carla")
+        jpg=base64.b64encode(b"\xff\xd8\xff\xe0photo\xff\xd9").decode()
+        m4a=base64.b64encode(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00").decode()
+        t_id=self.call("/v1/send",{"target":b,"body":"Aviso importante","client_id":"fw-src-txt"},ta)[1]["id"]
+        i_id=self.call("/v1/send",{"target":b,"body":"","caption":"Foto família","media_kind":"image","media":jpg,"client_id":"fw-src-img"},ta)[1]["id"]
+        a_id=self.call("/v1/send",{"target":b,"body":"🎤 Mensagem de voz","media_kind":"audio","media":m4a,"client_id":"fw-src-aud"},ta)[1]["id"]
+        # Bruno encaminha texto para grupo e imagem/áudio para Carla
+        st,ft=self.call("/v1/forward",{"source_id":t_id,"target":0,"client_id":"fw-dst-txt-1"},tb)
+        self.assertEqual(st,200)
+        st,fi=self.call("/v1/forward",{"source_id":i_id,"target":c,"client_id":"fw-dst-img-1"},tb)
+        self.assertEqual(st,200)
+        st,fa=self.call("/v1/forward",{"source_id":a_id,"target":c,"client_id":"fw-dst-aud-1"},tb)
+        self.assertEqual(st,200)
+        # Metadados: forwarded=True e zero vazamento de source_mid
+        grp_msgs=self.call("/v1/history",{"target":0},tc)[1]["messages"]
+        f_msg=next(x for x in grp_msgs if x["id"]==ft["id"])
+        self.assertTrue(f_msg["forwarded"])
+        self.assertNotIn("source_mid",f_msg)
+        self.assertEqual(f_msg["body"],"Aviso importante")
+        # Apagar original mantém /v1/media da cópia encaminhada
+        self.assertEqual(self.call("/v1/delete",{"id":i_id},ta)[0],200)
+        self.assertEqual(self.call("/v1/media",{"id":i_id},tb)[0],404)
+        st,media_copy=self.call("/v1/media",{"id":fi["id"]},tc)
+        self.assertEqual(st,200); self.assertEqual(media_copy["kind"],"image"); self.assertEqual(media_copy["data"],jpg)
+        st,aud_copy=self.call("/v1/media",{"id":fa["id"]},tc)
+        self.assertEqual(st,200); self.assertEqual(aud_copy["kind"],"audio")
+        # Encaminhar apagada -> 409; terceiro sem acesso -> 404; membro novo sem receipt -> 404
+        self.assertEqual(self.call("/v1/forward",{"source_id":i_id,"target":0,"client_id":"fw-del-001"},tb)[0],409)
+        self.assertEqual(self.call("/v1/forward",{"source_id":t_id,"target":0,"client_id":"fw-unauth-1"},tc)[0],404)
+        d,td=self.account("fw-d@example.com","Daniel")
+        self.assertEqual(self.call("/v1/forward",{"source_id":ft["id"],"target":c,"client_id":"fw-newmem-1"},td)[0],404)
+        # Destinatário bloqueado -> 404
+        with server.db() as conn:
+            conn.execute("INSERT INTO disabled_accounts VALUES(?)",(d,))
+        self.assertEqual(self.call("/v1/forward",{"source_id":t_id,"target":d,"client_id":"fw-dis-001"},tb)[0],404)
+        # Idempotência client_id: retry idêntico -> 200 mesmo id; divergente -> 409; colisão /v1/send vs /v1/forward -> 409
+        self.assertEqual(self.call("/v1/forward",{"source_id":t_id,"target":0,"client_id":"fw-dst-txt-1"},tb),(200,{"id":ft["id"]}))
+        self.assertEqual(self.call("/v1/forward",{"source_id":t_id,"target":c,"client_id":"fw-dst-txt-1"},tb)[0],409)
+        self.assertEqual(self.call("/v1/send",{"target":0,"body":"Aviso importante","client_id":"fw-dst-txt-1"},tb)[0],409)
+        self.assertEqual(self.call("/v1/forward",{"source_id":t_id,"target":c,"client_id":"fw-src-txt"},ta)[0],409)
+        # Cota 128 MB -> 413
+        with server.db() as conn:
+            conn.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,0,NULL,?,?)",(a,b,"Big",server.now(),"fw-big-dummy"))
+            dummy_id=conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute("INSERT INTO attachments VALUES(?,?,?)",(dummy_id,"image",b"\x00"*(128*1048576)))
+        self.assertEqual(self.call("/v1/forward",{"source_id":fi["id"],"target":0,"client_id":"fw-quota-1"},tb)[0],413)
+
+    def test_pin_unpin_replace_delete_edit_and_group_history_barrier(self):
+        a,ta=self.account("pin-a@example.com","Ana")
+        b,tb=self.account("pin-b@example.com","Bruno")
+        m1=self.call("/v1/send",{"target":0,"body":"Aviso 1","client_id":"pin-g-001"},ta)[1]["id"]
+        m2=self.call("/v1/send",{"target":0,"body":"Aviso 2","client_id":"pin-g-002"},tb)[1]["id"]
+        # Fixar m1 no grupo e substituir por m2
+        st,p1=self.call("/v1/pin",{"id":m1},ta)
+        self.assertEqual(st,200); self.assertEqual(p1["pinned"]["id"],m1)
+        st,p2=self.call("/v1/pin",{"id":m2},tb)
+        self.assertEqual(st,200); self.assertEqual(p2["pinned"]["id"],m2)
+        self.assertEqual(self.call("/v1/history",{"target":0},ta)[1]["pinned"]["id"],m2)
+        # Edição refletida no banner
+        self.assertEqual(self.call("/v1/edit",{"id":m2,"body":"Aviso 2 editado"},tb)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":0},ta)[1]["pinned"]["preview"],"Aviso 2 editado")
+        # Barreira histórica: membro novo não vê pin anterior em history, nem pode fixar/desafixar
+        c,tc=self.account("pin-c@example.com","Carla")
+        self.assertIsNone(self.call("/v1/history",{"target":0},tc)[1]["pinned"])
+        self.assertEqual(self.call("/v1/pin",{"id":m2},tc)[0],404)
+        self.assertEqual(self.call("/v1/unpin",{"target":0},tc)[0],404)
+        # Corrida: unpin com id divergente não apaga pin novo
+        st,unp_race=self.call("/v1/unpin",{"target":0,"id":m1},ta)
+        self.assertEqual(st,200); self.assertEqual(unp_race["pinned"]["id"],m2)
+        # Deleção limpa pin automaticamente
+        self.assertEqual(self.call("/v1/delete",{"id":m2},tb)[0],200)
+        self.assertIsNone(self.call("/v1/history",{"target":0},ta)[1]["pinned"])
+        self.assertEqual(self.call("/v1/pin",{"id":m2},ta)[0],409)
+        # Privado: fixar e desafixar
+        pm=self.call("/v1/send",{"target":b,"body":"Pin privado","client_id":"pin-p-001"},ta)[1]["id"]
+        self.assertEqual(self.call("/v1/pin",{"id":pm},tb)[1]["pinned"]["id"],pm)
+        self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["pinned"]["id"],pm)
+        self.assertIsNone(self.call("/v1/unpin",{"target":b,"id":pm},ta)[1]["pinned"])
+        self.assertIsNone(self.call("/v1/history",{"target":a},tb)[1]["pinned"])
+
+    def test_reply_group_message_in_private_security_and_metadata(self):
+        a,ta=self.account("rp-a@example.com","Ana")
+        b,tb=self.account("rp-b@example.com","Bruno")
+        c,tc=self.account("rp-c@example.com","Carla")
+        gm=self.call("/v1/send",{"target":0,"body":"Quem vem almoçar?","important":True,"client_id":"rp-grp-001"},ta)[1]["id"]
+        # Bruno responde Ana no privado citando mensagem de Ana no grupo -> 200, reply_from_group=True, resolve replied
+        st,dm=self.call("/v1/send",{"target":a,"body":"Eu vou sim!","reply":gm,"client_id":"rp-dm-001"},tb)
+        self.assertEqual(st,200)
+        hist_a=self.call("/v1/history",{"target":b},ta)[1]["messages"]
+        dm_row=next(x for x in hist_a if x["id"]==dm["id"])
+        self.assertTrue(dm_row["reply_from_group"])
+        self.assertEqual(dm_row["reply_preview"],"Quem vem almoçar?")
+        grp_a=self.call("/v1/history",{"target":0},ta)[1]["messages"]
+        self.assertEqual(next(x for x in grp_a if x["id"]==gm)["replied"],1)
+        # Edição e deleção da msg original no grupo refletem no reply_preview do DM
+        self.assertEqual(self.call("/v1/edit",{"id":gm,"body":"Quem vem jantar?"},ta)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["messages"][0]["reply_preview"],"Quem vem jantar?")
+        # Bloqueios de segurança: DM com terceiro Carla (403), própria msg no grupo no DM (403), privado no grupo (403), quick_reply cross-chat (400)
+        self.assertEqual(self.call("/v1/send",{"target":c,"body":"Fofoca","reply":gm,"client_id":"rp-bad-1"},tb)[0],403)
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"Auto","reply":gm,"client_id":"rp-bad-2"},ta)[0],403)
+        self.assertEqual(self.call("/v1/send",{"target":0,"body":"Priv no grupo","reply":dm["id"],"client_id":"rp-bad-3"},ta)[0],403)
+        self.assertEqual(self.call("/v1/send",{"target":a,"body":"OK 👍","reply":gm,"quick_reply":True,"client_id":"rp-bad-4"},tb)[0],400)
+        # Membro novo sem receipt no grupo -> 403
+        d,td=self.account("rp-d@example.com","Daniel")
+        self.assertEqual(self.call("/v1/send",{"target":a,"body":"Oi","reply":gm,"client_id":"rp-bad-5"},td)[0],403)
+        # Deleção da msg original no grupo reflete no reply_preview do DM
+        self.assertEqual(self.call("/v1/delete",{"id":gm},ta)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["messages"][0]["reply_preview"],server.DELETED_BODY)
+
+    def test_v140_backup_foreign_keys_and_existing_tables_unchanged(self):
+        from backup import verified_backup
+        a,ta=self.account("bk-a@example.com","Ana")
+        b,tb=self.account("bk-b@example.com","Bruno")
+        m1=self.call("/v1/send",{"target":0,"body":"Antes","client_id":"bk-v140-001"},ta)[1]["id"]
+        self.assertEqual(self.call("/v1/edit",{"id":m1,"body":"Depois"},ta)[0],200)
+        self.assertEqual(self.call("/v1/pin",{"id":m1},ta)[0],200)
+        self.assertEqual(self.call("/v1/forward",{"source_id":m1,"target":b,"client_id":"bk-v140-002"},ta)[0],200)
+        with server.db() as conn:
+            msg_cols=[r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
+            att_cols=[r["name"] for r in conn.execute("PRAGMA table_info(attachments)").fetchall()]
+            fk_issues=conn.execute("PRAGMA foreign_key_check").fetchall()
+        self.assertEqual(msg_cols,["id","sender","target","body","important","reply","created","client_id"])
+        self.assertEqual(att_cols,["mid","kind","content"])
+        self.assertEqual(fk_issues,[])
+        bkp=verified_backup(server.DB,Path(self.tmp.name)/"backups")
+        self.assertTrue(bkp.is_file())
+
 if __name__=="__main__": unittest.main()
