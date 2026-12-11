@@ -9,10 +9,16 @@ from urllib.request import Request, urlopen
 from pathlib import Path
 
 import server
+import vault as vault_mod
 
 class FamilyChatTest(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
+        self._saved_env={k:os.environ.get(k) for k in ("FAMILYCHAT_MASTER_KEY","FAMILYCHAT_MASTER_KEY_FILE","FAMILYCHAT_REQUIRE_VAULT")}
+        os.environ.pop("FAMILYCHAT_MASTER_KEY",None)
+        os.environ.pop("FAMILYCHAT_REQUIRE_VAULT",None)
+        os.environ["FAMILYCHAT_MASTER_KEY_FILE"]=str(Path(self.tmp.name)/"no-vault.key")
+        server.close_vault()
         server.DB=Path(self.tmp.name)/"chat.sqlite"
         self.original_apk=server.APK
         server.APK=Path(self.tmp.name)/"familychat.apk"
@@ -24,7 +30,12 @@ class FamilyChatTest(unittest.TestCase):
         self.thread.start()
         self.url="http://127.0.0.1:"+str(self.http.server_port)
     def tearDown(self):
-        self.http.shutdown(); self.http.server_close(); self.thread.join(); server.APK=self.original_apk; self.tmp.cleanup()
+        self.http.shutdown(); self.http.server_close(); self.thread.join()
+        server.close_vault()
+        for k,v in self._saved_env.items():
+            if v is None: os.environ.pop(k,None)
+            else: os.environ[k]=v
+        server.APK=self.original_apk; self.tmp.cleanup()
     def call(self,path,data=None,token=None):
         headers={}
         if token: headers["Authorization"]="Bearer "+token
@@ -1205,5 +1216,369 @@ class FamilyChatTest(unittest.TestCase):
         self.assertEqual(self.call("/v1/recover", {"email": "pw6@example.com", "code": code, "password": "65432"})[0], 400)
         self.assertEqual(self.call("/v1/recover", {"email": "pw6@example.com", "code": code, "password": "654321"})[0], 200)
         self.assertEqual(self.call("/v1/login", {"email": "pw6@example.com", "password": "654321"})[0], 200)
+
+    def _write_key_file(self, name="master.key", hex_key=None, mode=0o600):
+        import secrets
+        key_hex = hex_key if hex_key is not None else secrets.token_hex(32)
+        p = Path(self.tmp.name) / name
+        p.write_text(key_hex + "\n", encoding="ascii")
+        os.chmod(p, mode)
+        return p, key_hex
+
+    def test_v170_vault_loading_permissions_and_no_env_secret(self):
+        import secrets
+        good_hex = secrets.token_hex(32)
+        good_path, _ = self._write_key_file("good.key", good_hex, mode=0o600)
+
+        # 1. Segredo em variável de ambiente é bloqueado
+        os.environ["FAMILYCHAT_MASTER_KEY"] = good_hex
+        try:
+            with self.assertRaises(vault_mod.VaultConfigError):
+                vault_mod.Vault.from_file(good_path)
+            with self.assertRaises(vault_mod.VaultConfigError):
+                server.init()
+        finally:
+            os.environ.pop("FAMILYCHAT_MASTER_KEY", None)
+
+        # 2. Arquivo inexistente -> VaultKeyMissingError
+        with self.assertRaises(vault_mod.VaultKeyMissingError):
+            vault_mod.Vault.from_file(Path(self.tmp.name) / "missing.key")
+
+        # 3. Diretório em vez de arquivo regular -> VaultConfigError
+        dir_path = Path(self.tmp.name) / "keydir"
+        dir_path.mkdir(mode=0o700)
+        with self.assertRaises(vault_mod.VaultConfigError):
+            vault_mod.Vault.from_file(dir_path)
+
+        # 4. Arquivo grande (> 256 bytes) -> VaultConfigError
+        big_path = Path(self.tmp.name) / "big.key"
+        big_path.write_text(good_hex + (" " * 250), encoding="ascii")
+        os.chmod(big_path, 0o600)
+        with self.assertRaises(vault_mod.VaultConfigError):
+            vault_mod.Vault.from_file(big_path)
+
+        # 5. Permissões inseguras (0644) recusadas com strict_perms=True; 0400 e 0600 aceitas
+        open_path, _ = self._write_key_file("open.key", good_hex, mode=0o644)
+        with self.assertRaises(vault_mod.VaultConfigError):
+            vault_mod.Vault.from_file(open_path, strict_perms=True)
+        ro_path, _ = self._write_key_file("ro.key", good_hex, mode=0o400)
+        v_ro = vault_mod.Vault.from_file(ro_path)
+        self.assertEqual(repr(v_ro), f"<Vault active key_id={v_ro.key_id_prefix}...>")
+        self.assertNotIn(good_hex, repr(v_ro))
+        v_ro.close()
+
+        # 6. Hex inválido / tamanho errado / chave degenerada -> VaultConfigError
+        for bad_name, bad_val in (
+            ("short.key", "abcd1234"),
+            ("nonhex.key", "z" * 64),
+            ("zeros.key", "00" * 32),
+            ("lowent.key", "ab" * 32),
+        ):
+            bp, _ = self._write_key_file(bad_name, bad_val, mode=0o600)
+            with self.assertRaises(vault_mod.VaultConfigError, msg=bad_name):
+                vault_mod.Vault.from_file(bp)
+
+        # 7. Memória zerada no close() e recusa após fechado
+        v = vault_mod.Vault.from_file(good_path)
+        kek_ref = v._kek
+        sub_refs = list(v._subkeys.values())
+        self.assertEqual(len(sub_refs), 7)
+        v.close()
+        self.assertTrue(all(b == 0 for b in kek_ref))
+        for sb in sub_refs:
+            self.assertTrue(all(b == 0 for b in sb))
+        with self.assertRaises(vault_mod.VaultUnavailableError):
+            v.encrypt_text("oi", "messages", "body", "1")
+
+    def test_v170_encryption_at_rest_roundtrip_and_aad_binding(self):
+        import base64
+        key_path, _ = self._write_key_file("enc.key", mode=0o600)
+        os.environ["FAMILYCHAT_MASTER_KEY_FILE"] = str(key_path)
+        server.init()
+        self.assertIsNotNone(server.VAULT)
+
+        a, ta = self.account("enc-a@example.com", "Ana")
+        b, tb = self.account("enc-b@example.com", "Bruno")
+
+        # /v1/me expõe encryption_at_rest=True; /v1/version não expõe
+        st, me = self.call("/v1/me", token=ta)
+        self.assertEqual(st, 200)
+        self.assertTrue(me.get("encryption_at_rest"))
+        st, ver = self.call("/v1/version")
+        self.assertEqual(st, 200)
+        self.assertEqual(ver["version"], "1.7.0")
+        self.assertEqual(ver["version_code"], 170)
+        self.assertNotIn("encryption_at_rest", ver)
+        self.assertNotIn("key_id", ver)
+
+        # Mensagem normal, literal "fc1:texto", reply, edit, forward, delete
+        secret_msg = "Segredo familiar super confidencial 123"
+        st, r1 = self.call("/v1/send", {"target": b, "body": secret_msg, "important": True, "client_id": "enc-msg-0001"}, ta)
+        self.assertEqual(st, 200)
+        mid1 = r1["id"]
+        # Idempotência com mensagem cifrada
+        st, r1_dup = self.call("/v1/send", {"target": b, "body": secret_msg, "important": True, "client_id": "enc-msg-0001"}, ta)
+        self.assertEqual(st, 200)
+        self.assertEqual(r1_dup["id"], mid1)
+
+        st, r_lit = self.call("/v1/send", {"target": b, "body": "fc1:texto", "client_id": "enc-msg-0002"}, ta)
+        self.assertEqual(st, 200)
+        mid_lit = r_lit["id"]
+
+        st, r_rep = self.call("/v1/send", {"target": a, "body": "Respondendo!", "reply": mid1, "client_id": "enc-msg-0003"}, tb)
+        self.assertEqual(st, 200)
+        mid_rep = r_rep["id"]
+
+        self.assertEqual(self.call("/v1/edit", {"id": mid_rep, "body": "Respondendo editado!"}, tb)[0], 200)
+        st, r_fwd = self.call("/v1/forward", {"source_id": mid1, "target": 0, "client_id": "enc-fwd-0001"}, ta)
+        self.assertEqual(st, 200)
+        mid_fwd = r_fwd["id"]
+        self.assertEqual(self.call("/v1/pin", {"id": mid1}, ta)[0], 200)
+
+        # Imagem, áudio, avatar, push_key e push_subscription
+        jpg_bytes = b"\xff\xd8\xff\xe0" + b"JPEGDATA12345678" + b"\xff\xd9"
+        m4a_bytes = b"\x00\x00\x00\x18ftypM4A " + b"AUDIODATA12345678"
+        st, r_img = self.call("/v1/send", {"target": b, "body": "Foto secreta", "media_kind": "image", "media": base64.b64encode(jpg_bytes).decode(), "client_id": "enc-img-0001"}, ta)
+        self.assertEqual(st, 200)
+        mid_img = r_img["id"]
+        st, r_aud = self.call("/v1/send", {"target": b, "body": "", "media_kind": "audio", "media": base64.b64encode(m4a_bytes).decode(), "client_id": "enc-aud-0001"}, ta)
+        self.assertEqual(st, 200)
+        mid_aud = r_aud["id"]
+        self.assertEqual(self.call("/v1/avatar", {"data": base64.b64encode(jpg_bytes).decode()}, ta)[0], 200)
+
+        st, pk = self.call("/v1/push/key", token=ta)
+        self.assertEqual(st, 200)
+        self.assertTrue(pk["key"])
+
+        p256dh_plain = base64.urlsafe_b64encode(b"\x04" + bytes(range(64))).decode().rstrip("=")
+        auth_plain = base64.urlsafe_b64encode(bytes(range(16))).decode().rstrip("=")
+        ep = "https://fcm.googleapis.com/fcm/send/enc-sub-001"
+        req = Request(
+            self.url + "/v1/push/subscribe",
+            data=json.dumps({"endpoint": ep, "keys": {"p256dh": p256dh_plain, "auth": auth_plain}}).encode(),
+            headers={"Authorization": "Bearer " + ta, "Content-Type": "application/json", "X-FamilyChat-Web": "1", "Sec-Fetch-Site": "same-origin"},
+        )
+        with urlopen(req, timeout=15) as resp:
+            self.assertEqual(resp.status, 200)
+
+        # Inspeção do SQLite cru: tudo cifrado, zero plaintext em disco
+        with server.db() as conn:
+            raw_msgs = conn.execute("SELECT id, body FROM messages").fetchall()
+            self.assertGreaterEqual(len(raw_msgs), 6)
+            for row in raw_msgs:
+                self.assertTrue(vault_mod.is_encrypted_text(row["body"]), f"msg {row['id']} não cifrada")
+                self.assertNotIn("Segredo familiar", row["body"])
+                self.assertNotEqual(row["body"], "fc1:texto")
+            raw_atts = conn.execute("SELECT mid, content FROM attachments").fetchall()
+            self.assertEqual(len(raw_atts), 2)
+            for row in raw_atts:
+                self.assertTrue(vault_mod.is_encrypted_blob(row["content"]))
+                self.assertNotIn(b"JPEGDATA", row["content"])
+                self.assertNotIn(b"AUDIODATA", row["content"])
+            raw_av = conn.execute("SELECT content FROM avatars WHERE uid=?", (a,)).fetchone()
+            self.assertTrue(vault_mod.is_encrypted_blob(raw_av["content"]))
+            raw_pk = conn.execute("SELECT pem FROM push_keys WHERE id=1").fetchone()
+            self.assertTrue(vault_mod.is_encrypted_text(raw_pk["pem"]))
+            self.assertNotIn("BEGIN PRIVATE KEY", raw_pk["pem"])
+            raw_sub = conn.execute("SELECT p256dh, auth FROM push_subscriptions WHERE endpoint=?", (ep,)).fetchone()
+            self.assertTrue(vault_mod.is_encrypted_text(raw_sub["p256dh"]))
+            self.assertTrue(vault_mod.is_encrypted_text(raw_sub["auth"]))
+            self.assertNotEqual(raw_sub["p256dh"], p256dh_plain)
+            self.assertNotEqual(raw_sub["auth"], auth_plain)
+
+        # Roundtrip de leitura via API
+        st, hist = self.call("/v1/history", {"target": b}, ta)
+        self.assertEqual(st, 200)
+        by_id = {m["id"]: m for m in hist["messages"]}
+        self.assertEqual(by_id[mid1]["body"], secret_msg)
+        self.assertEqual(by_id[mid_lit]["body"], "fc1:texto")
+        self.assertEqual(by_id[mid_rep]["body"], "Respondendo editado!")
+        self.assertEqual(by_id[mid_rep]["reply_preview"], secret_msg)
+        self.assertEqual(hist["pinned"]["body"], secret_msg)
+        self.assertEqual(self.call("/v1/media", {"id": mid_img}, tb)[1]["data"], base64.b64encode(jpg_bytes).decode())
+        self.assertEqual(self.call("/v1/media", {"id": mid_aud}, tb)[1]["data"], base64.b64encode(m4a_bytes).decode())
+        with urlopen(Request(self.url + f"/v1/avatar/{a}", headers={"Authorization": "Bearer " + tb}), timeout=15) as r:
+            self.assertEqual(r.read(), jpg_bytes)
+        self.assertEqual(self.call("/v1/events?after=0", token=tb)[1]["events"][0]["body"], secret_msg)
+        self.assertEqual(self.call("/v1/reply-requests", token=ta)[1]["sent"][0]["body"], secret_msg)
+        self.assertEqual(self.call("/v1/delete", {"id": mid_fwd}, ta)[0], 200)
+        with server.db() as conn:
+            del_body = conn.execute("SELECT body FROM messages WHERE id=?", (mid_fwd,)).fetchone()["body"]
+            self.assertTrue(vault_mod.is_encrypted_text(del_body))
+            self.assertNotIn("Mensagem apagada", del_body)
+
+        # Anti-transplante AAD: copiar ciphertext de mid1 para mid_lit falha na autenticação
+        with server.db() as conn:
+            ct1 = conn.execute("SELECT body FROM messages WHERE id=?", (mid1,)).fetchone()["body"]
+            conn.execute("UPDATE messages SET body=? WHERE id=?", (ct1, mid_lit))
+        with self.assertRaises(vault_mod.VaultDecryptError) as ctx:
+            server.dec_text(ct1, "messages", "body", mid_lit)
+        self.assertNotIn(secret_msg, str(ctx.exception))
+        self.assertNotIn(ct1, str(ctx.exception))
+        st_err, err_body = self.call("/v1/history", {"target": b}, ta)
+        self.assertEqual(st_err, 500)
+        self.assertNotIn(secret_msg, json.dumps(err_body))
+
+    def test_v170_search_encrypted_membership_unicode_deleted_and_limits(self):
+        key_path, _ = self._write_key_file("search.key", mode=0o600)
+        os.environ["FAMILYCHAT_MASTER_KEY_FILE"] = str(key_path)
+        server.init()
+
+        a, ta = self.account("srch-a@example.com", "Ana")
+        b, tb = self.account("srch-b@example.com", "Bruno")
+
+        # Mensagem antiga no grupo antes de Carla entrar (barreira histórica)
+        st, r_early = self.call("/v1/send", {"target": 0, "body": "Segredo antigo de família: café especial", "client_id": "srch-early-0001"}, ta)
+        self.assertEqual(st, 200)
+        early_mid = r_early["id"]
+
+        # Carla entra depois
+        c, tc = self.account("srch-c@example.com", "Carla")
+
+        # Mensagem com acento e reply + mensagem apagada
+        st, r_accent = self.call("/v1/send", {"target": 0, "body": "Café da manhã no sábado", "client_id": "srch-acc-0001"}, ta)
+        self.assertEqual(st, 200)
+        acc_mid = r_accent["id"]
+        st, r_rep = self.call("/v1/send", {"target": 0, "body": "Adorei o café também!", "reply": acc_mid, "client_id": "srch-rep-0001"}, tb)
+        self.assertEqual(st, 200)
+        rep_mid = r_rep["id"]
+        st, r_del = self.call("/v1/send", {"target": 0, "body": "Café que será apagado", "client_id": "srch-del-0001"}, ta)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.call("/v1/delete", {"id": r_del["id"]}, ta)[0], 200)
+
+        # Inserir > 550 mensagens cifradas diretamente para cruzar SEARCH_BATCH_SIZE=500
+        ts = server.now()
+        with server.db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for i in range(560):
+                body_plain = f"Conversa cotidiana número {i}"
+                mid = conn.execute(
+                    "INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,0,'',0,NULL,?,?)",
+                    (a, ts, f"bulk-srch-{i:04d}"),
+                ).lastrowid
+                conn.execute("UPDATE messages SET body=? WHERE id=?", (server.enc_text(body_plain, "messages", "body", mid), mid))
+                conn.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)", [(mid, b), (mid, c)])
+
+        # Ana busca "CAFÉ" (case-insensitive + acento, atravessando >550 msgs)
+        st, res_a = self.call("/v1/search", {"target": 0, "query": "CAFÉ"}, ta)
+        self.assertEqual(st, 200)
+        ids_a = [m["id"] for m in res_a["messages"]]
+        self.assertEqual(ids_a, [early_mid, acc_mid, rep_mid])
+        self.assertNotIn(r_del["id"], ids_a)
+        rep_item = next(m for m in res_a["messages"] if m["id"] == rep_mid)
+        self.assertEqual(rep_item["reply_preview"], "Café da manhã no sábado")
+        for internal_key in ("_reply_id", "_reply_body", "_reply_deleted", "_reply_media_kind"):
+            self.assertNotIn(internal_key, rep_item)
+
+        # Carla NÃO vê a mensagem anterior à sua entrada
+        st, res_c = self.call("/v1/search", {"target": 0, "query": "café"}, tc)
+        self.assertEqual(st, 200)
+        ids_c = [m["id"] for m in res_c["messages"]]
+        self.assertEqual(ids_c, [acc_mid, rep_mid])
+        self.assertNotIn(early_mid, ids_c)
+
+        # Rate limit dedicado de busca (30/min -> 31ª retorna 429)
+        server.LIMITS.clear()
+        for _ in range(30):
+            st_ok, _ = self.call("/v1/search", {"target": 0, "query": "café"}, tb)
+            self.assertEqual(st_ok, 200)
+        st_429, _ = self.call("/v1/search", {"target": 0, "query": "café"}, tb)
+        self.assertEqual(st_429, 429)
+
+    def test_v170_migrate_encryption_idempotent_and_fail_closed_startup(self):
+        import base64
+        from backup import verified_backup
+
+        # 1. Fase legada (sem cofre)
+        self.assertIsNone(server.VAULT)
+        a, ta = self.account("mig-a@example.com", "Ana")
+        b, tb = self.account("mig-b@example.com", "Bruno")
+        self.assertFalse(self.call("/v1/me", token=ta)[1]["encryption_at_rest"])
+        st, r_leg = self.call("/v1/send", {"target": b, "body": "Mensagem legada em claro", "client_id": "mig-leg-0001"}, ta)
+        self.assertEqual(st, 200)
+        leg_mid = r_leg["id"]
+        jpg = b"\xff\xd8\xff\xe0" + b"LEGACYJPG" + b"\xff\xd9"
+        st, r_img = self.call("/v1/send", {"target": b, "body": "Foto legada", "media_kind": "image", "media": base64.b64encode(jpg).decode(), "client_id": "mig-img-0001"}, ta)
+        self.assertEqual(st, 200)
+        img_mid = r_img["id"]
+        self.assertEqual(self.call("/v1/avatar", {"data": base64.b64encode(jpg).decode()}, ta)[0], 200)
+        self.assertEqual(self.call("/v1/push/key", token=ta)[0], 200)
+        p256dh_plain = base64.urlsafe_b64encode(b"\x04" + bytes(range(64))).decode().rstrip("=")
+        auth_plain = base64.urlsafe_b64encode(bytes(range(16))).decode().rstrip("=")
+        ep = "https://fcm.googleapis.com/fcm/send/mig-sub-001"
+        req = Request(
+            self.url + "/v1/push/subscribe",
+            data=json.dumps({"endpoint": ep, "keys": {"p256dh": p256dh_plain, "auth": auth_plain}}).encode(),
+            headers={"Authorization": "Bearer " + ta, "Content-Type": "application/json", "X-FamilyChat-Web": "1", "Sec-Fetch-Site": "same-origin"},
+        )
+        with urlopen(req, timeout=15) as resp:
+            self.assertEqual(resp.status, 200)
+
+        st_pre = server.encryption_status()
+        self.assertFalse(st_pre["vault_active"])
+        self.assertEqual(st_pre["tables"]["messages"]["plaintext"], 2)
+        self.assertEqual(st_pre["tables"]["messages"]["encrypted"], 0)
+
+        # 2. Ativar cofre -> modo híbrido (lê legado + grava novo cifrado)
+        key_path, _ = self._write_key_file("mig.key", mode=0o600)
+        os.environ["FAMILYCHAT_MASTER_KEY_FILE"] = str(key_path)
+        server.init()
+        self.assertIsNotNone(server.VAULT)
+        st, r_new = self.call("/v1/send", {"target": b, "body": "Mensagem nova já cifrada", "client_id": "mig-new-0001"}, ta)
+        self.assertEqual(st, 200)
+        new_mid = r_new["id"]
+        st, hist_hyb = self.call("/v1/history", {"target": b}, ta)
+        self.assertEqual([m["body"] for m in hist_hyb["messages"]], ["Mensagem legada em claro", "Foto legada", "Mensagem nova já cifrada"])
+
+        # 3. 1ª migração (batch_size=10)
+        res1 = server.migrate_encryption(batch_size=10)
+        self.assertTrue(res1["vault_active"])
+        self.assertIsNotNone(res1["migrated_at"])
+        self.assertEqual(res1["tables"]["messages"]["migrated"], 2)
+        self.assertEqual(res1["tables"]["messages"]["already_encrypted"], 1)
+        self.assertEqual(res1["tables"]["attachments"]["migrated"], 1)
+        self.assertEqual(res1["tables"]["avatars"]["migrated"], 1)
+        self.assertEqual(res1["tables"]["push_keys"]["migrated"], 1)
+        self.assertEqual(res1["tables"]["push_subscriptions"]["migrated"], 1)
+
+        # 4. 2ª migração idempotente
+        res2 = server.migrate_encryption()
+        for tbl in ("push_keys", "push_subscriptions", "messages", "attachments", "avatars"):
+            self.assertEqual(res2["tables"][tbl]["migrated"], 0, tbl)
+        self.assertEqual(res2["tables"]["messages"]["already_encrypted"], 3)
+
+        st_post = server.encryption_status()
+        self.assertTrue(st_post["vault_active"])
+        self.assertEqual(st_post["key_id_prefix"], server.VAULT.key_id_prefix)
+        for tbl in ("push_keys", "push_subscriptions", "messages", "attachments", "avatars"):
+            self.assertEqual(st_post["tables"][tbl]["plaintext"], 0, tbl)
+
+        # Leitura íntegra após migração
+        st, hist_post = self.call("/v1/history", {"target": b}, ta)
+        self.assertEqual(st, 200)
+        self.assertEqual([m["id"] for m in hist_post["messages"]], [leg_mid, img_mid, new_mid])
+        self.assertEqual(self.call("/v1/media", {"id": img_mid}, tb)[1]["data"], base64.b64encode(jpg).decode())
+
+        # 5. Backup verificado funciona sobre banco cifrado (sem depender de cofre)
+        bdir = Path(self.tmp.name) / "backups"
+        snap = verified_backup(server.DB, bdir, encrypt=False)
+        self.assertTrue(snap.is_file())
+
+        # 6. Startup fail-closed: chave ausente, chave errada, FAMILYCHAT_REQUIRE_VAULT=1
+        os.environ["FAMILYCHAT_MASTER_KEY_FILE"] = str(Path(self.tmp.name) / "absent.key")
+        with self.assertRaises(vault_mod.VaultKeyMissingError):
+            server.init()
+
+        wrong_key_path, _ = self._write_key_file("wrong.key", mode=0o600)
+        os.environ["FAMILYCHAT_MASTER_KEY_FILE"] = str(wrong_key_path)
+        with self.assertRaises(vault_mod.VaultKeyMismatchError):
+            server.init()
+
+        # Banco novo com FAMILYCHAT_REQUIRE_VAULT=1 e chave ausente -> VaultKeyMissingError
+        server.DB = Path(self.tmp.name) / "fresh_req.sqlite"
+        os.environ["FAMILYCHAT_MASTER_KEY_FILE"] = str(Path(self.tmp.name) / "absent.key")
+        os.environ["FAMILYCHAT_REQUIRE_VAULT"] = "1"
+        with self.assertRaises(vault_mod.VaultKeyMissingError):
+            server.init()
 
 if __name__=="__main__": unittest.main()

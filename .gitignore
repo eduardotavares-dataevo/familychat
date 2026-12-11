@@ -26,3 +26,7 @@ __pycache__/
 *.db-*
 *.log
 **/backups/
+.venv/
+*.age
+*master_key*
+*master.key*

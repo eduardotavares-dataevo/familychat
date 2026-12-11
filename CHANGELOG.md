@@ -2,6 +2,20 @@
 
 Este histórico resume as melhorias e correções de cada versão publicada. Os detalhes técnicos de testes e implantação estão em [docs/OPERACAO.md](docs/OPERACAO.md).
 
+## [1.7.0] - 2026-12-11
+
+- **Novidades (Nível 2 de Segurança — Cofre Isolado e Criptografia em Repouso):**
+  - **Cofre isolado de segredos (`server/vault.py`):** a chave mestra de 256 bits é carregada exclusivamente de arquivo somente leitura (`/run/secrets/familychat_master_key`, permissão `0400`, volume isolado fora de `/data`), com bloqueio explícito contra segredos em `.env` ou variáveis de ambiente (`FAMILYCHAT_MASTER_KEY`), validação estrita de permissões/entropia e derivação de 7 subchaves independentes via `HKDF-SHA256`.
+  - **Criptografia autenticada em repouso no SQLite (`AES-256-GCM`):** mensagens (`messages.body`), anexos (`attachments.content`), fotos de perfil (`avatars.content`), chaves VAPID (`push_keys.pem`) e assinaturas de Web Push (`push_subscriptions.p256dh` e `auth`) passam a ser gravados cifrados em envelopes `fc1:`/`FC1\x00` com nonce único de 96 bits e vínculo de autenticação (AAD) por tabela, coluna e identificador do registro.
+  - **Inicialização segura (*fail-closed*) e migração controlada:** tabela satélite `vault_meta` com validação de `key_id` e canário criptográfico no startup (recusando iniciar se a chave mestra faltar ou não corresponder), além dos comandos CLI `migrate-encryption` (migração idempotente em lotes com verificação de integridade antes e depois) e `encryption-status`.
+  - **Busca em memória sobre dados cifrados:** `POST /v1/search` reescrito em 2 fases em memória (lotes de até 500 mensagens, paginação por keyset e limite de 30 req/min) preservando integralmente o isolamento entre conversas e a exclusão de mensagens apagadas.
+  - **Indicador de proteção em *Sobre* (Android e PWA):** `/v1/me` expõe `encryption_at_rest`, exibindo em **Menu → Sobre** que os dados estão cifrados em repouso no servidor.
+- **Segurança, compatibilidade e melhorias:**
+  - Esquema SQLite evoluído apenas com a tabela satélite `vault_meta` (zero `ALTER TABLE` nas tabelas existentes), mantendo `backup` funcional sem exigir cofre ativo e compatibilidade total com os backups locais cifrados `age` (`.sqlite3.age`) e com a cópia externa `offsite-backup.sh`.
+  - Zero novas permissões no `AndroidManifest.xml`, zero dependências externas em `app/build.gradle`, política CSP estrita preservada no PWA (`familychat-shell-170`) e `.gitignore`/`.dockerignore` reforçados contra vazamento de chaves.
+- **Validação:** 37 testes Python (incluindo cofre HKDF/AES-256-GCM, bloqueio de chave em env, startup *fail-closed* sem chave e com chave errada, AAD contra troca entre registros, busca cifrada, migração idempotente e backup sem chave), testes do Service Worker (`familychat-shell-170`) e auditoria estática de CSP estrita, 174 verificações Java puras (`ReminderPolicyTest`, `SyncPolicyTest`, `ChatPresentationTest`), sintaxe JavaScript, validação ponta a ponta no navegador em banco isolado (envio e busca decifrada com armazenamento `fc1:` no SQLite bruto, indicador em *Sobre* e 0 erros JS/CSP/HTTP 500), compilação e lint de release Android (0 erros); APK assinado com o certificado original, backup pré-publicação verificado, migração criptográfica concluída com `plaintext: 0` nas 5 tabelas, backup local `.sqlite3.age` confirmado no startup, cópia externa `offsite-backup.sh` validada e endpoints/APK conferidos byte a byte via HTTPS.
+- **Limitações e pendências:** validação física em iPhone/Safari e Android (proteção contra capturas `FLAG_SECURE`, aparelhos conectados, câmera direta, foto de perfil, digitando/gravando, botão flutuante, controle de mensagens, deslizar para responder, reações, exclusão, paginação, zoom, salvar fotos, gravação M4A, Web Push, emblema e cartão central) pendente; criptografia ponta a ponta (E2EE / Nível 3) permanece planejada para a próxima etapa.
+
 ## [1.6.0] - 2026-12-11
 
 - **Novidades (Nível 1 de Segurança e Proteção de Acesso — Backend, Android e PWA):**

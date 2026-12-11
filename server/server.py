@@ -21,10 +21,17 @@ from http.cookies import SimpleCookie, CookieError
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
 
+import vault as vault_mod
+
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "1.6.0"
-VERSION_CODE = 160
+VERSION = "1.7.0"
+VERSION_CODE = 170
+VAULT = None
+SEARCH_BATCH_SIZE = 500
+SEARCH_MAX_MATCHES = 100
+SEARCH_MAX_SCANNED = 50000
+SEARCH_TIME_BUDGET_SECONDS = 2.0
 EDIT_WINDOW_SECONDS = 900
 AVATAR_MAX_BYTES = 196608
 TYPING_TTL_SECONDS = 6.0
@@ -70,6 +77,7 @@ CREATE TABLE IF NOT EXISTS avatars(uid INTEGER PRIMARY KEY REFERENCES accounts(i
 CREATE TABLE IF NOT EXISTS rate_limits(id INTEGER PRIMARY KEY AUTOINCREMENT, bucket TEXT NOT NULL, ts INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS rate_limits_bucket_ts ON rate_limits(bucket, ts);
 CREATE TABLE IF NOT EXISTS session_meta(sid INTEGER PRIMARY KEY AUTOINCREMENT, digest TEXT UNIQUE NOT NULL REFERENCES sessions(digest) ON DELETE CASCADE, label TEXT NOT NULL, created INTEGER NOT NULL, last_seen INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS vault_meta(id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL, key_id TEXT NOT NULL, canary TEXT NOT NULL, created INTEGER NOT NULL, migrated_at INTEGER);
 CREATE INDEX IF NOT EXISTS push_session ON push_subscriptions(session);
 CREATE INDEX IF NOT EXISTS message_target ON messages(target,id);
 CREATE INDEX IF NOT EXISTS receipt_user ON receipts(uid,mid);
@@ -91,11 +99,12 @@ def push_key(c):
     from cryptography.hazmat.primitives import serialization
     row=c.execute("SELECT pem FROM push_keys WHERE id=1").fetchone()
     if row:
-        key=serialization.load_pem_private_key(row["pem"].encode(),password=None)
+        pem=dec_text(row["pem"],"push_keys","pem","1")
+        key=serialization.load_pem_private_key(pem.encode(),password=None)
     else:
         key=ec.generate_private_key(ec.SECP256R1())
         pem=key.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,serialization.NoEncryption()).decode()
-        c.execute("INSERT INTO push_keys VALUES(1,?)",(pem,))
+        c.execute("INSERT INTO push_keys VALUES(1,?)",(enc_text(pem,"push_keys","pem","1"),))
     pub=key.public_key().public_bytes(serialization.Encoding.X962,serialization.PublicFormat.UncompressedPoint)
     return base64.urlsafe_b64encode(pub).decode().rstrip("=")
 
@@ -144,7 +153,8 @@ def push_worker():
             if not key: continue
             # pywebpush expects a base64url DER key or a PEM filename.
             from cryptography.hazmat.primitives import serialization
-            private=serialization.load_pem_private_key(key["pem"].encode(),password=None)
+            pem=dec_text(key["pem"],"push_keys","pem","1")
+            private=serialization.load_pem_private_key(pem.encode(),password=None)
             encoded=base64.urlsafe_b64encode(private.private_bytes(serialization.Encoding.DER,serialization.PrivateFormat.PKCS8,serialization.NoEncryption())).decode()
             for r in rows:
                 if not valid_push_endpoint(r["endpoint"]): continue
@@ -153,8 +163,11 @@ def push_worker():
                     count=unread_count(c,r["uid"]) if active else 0
                 if not active: continue
                 try:
+                    rid=digest(r["endpoint"])
+                    p256dh=dec_text(r["p256dh"],"push_subscriptions","p256dh",rid)
+                    auth=dec_text(r["auth"],"push_subscriptions","auth",rid)
                     with NoRedirect() as transport:
-                        webpush(subscription_info={"endpoint":r["endpoint"],"keys":{"p256dh":r["p256dh"],"auth":r["auth"]}},
+                        webpush(subscription_info={"endpoint":r["endpoint"],"keys":{"p256dh":p256dh,"auth":auth}},
                             data=json.dumps({"important":bool(r["important"]),"unread":count,"mid":mid,"uid":r["uid"]}),vapid_private_key=encoded,
                             vapid_claims={"sub":"https://familychat.dataevo.com.br/"},ttl=300,timeout=8,requests_session=transport)
                 except WebPushException as e:
@@ -193,13 +206,90 @@ def db():
     try:
         with conn: yield conn
     finally: conn.close()
+def close_vault():
+    global VAULT
+    if VAULT is not None:
+        VAULT.close()
+        VAULT = None
+def enc_text(value, table, column, record_id):
+    if VAULT is None:
+        return value
+    return VAULT.encrypt_text(value, table, column, str(record_id))
+def dec_text(value, table, column, record_id):
+    if value is None:
+        return None
+    if vault_mod.is_encrypted_text(value):
+        if VAULT is None:
+            raise vault_mod.VaultUnavailableError("Cofre indisponível para dado cifrado.")
+        return VAULT.decrypt_text(value, table, column, str(record_id))
+    return value
+def enc_blob(data, table, column, record_id):
+    if VAULT is None:
+        return bytes(data)
+    return VAULT.encrypt_blob(data, table, column, str(record_id))
+def dec_blob(data, table, column, record_id):
+    if data is None:
+        return None
+    if vault_mod.is_encrypted_blob(data):
+        if VAULT is None:
+            raise vault_mod.VaultUnavailableError("Cofre indisponível para dado cifrado.")
+        return VAULT.decrypt_blob(data, table, column, str(record_id))
+    return bytes(data)
+def _has_encrypted_records(c):
+    if c.execute("SELECT 1 FROM messages WHERE substr(body,1,4)='fc1:' AND length(body)>=42 LIMIT 1").fetchone():
+        return True
+    if c.execute("SELECT 1 FROM push_keys WHERE substr(pem,1,4)='fc1:' AND length(pem)>=42 LIMIT 1").fetchone():
+        return True
+    if c.execute("SELECT 1 FROM push_subscriptions WHERE (substr(p256dh,1,4)='fc1:' AND length(p256dh)>=42) OR (substr(auth,1,4)='fc1:' AND length(auth)>=42) LIMIT 1").fetchone():
+        return True
+    if c.execute("SELECT 1 FROM attachments WHERE substr(content,1,4)=X'46433100' AND length(content)>=32 LIMIT 1").fetchone():
+        return True
+    if c.execute("SELECT 1 FROM avatars WHERE substr(content,1,4)=X'46433100' AND length(content)>=32 LIMIT 1").fetchone():
+        return True
+    return False
 def init():
+    global VAULT
     if not hasattr(hashlib, 'scrypt'):
         raise RuntimeError('Python com suporte a hashlib.scrypt obrigatório')
+    close_vault()
+    vault_mod.assert_no_env_secret()
     os.umask(0o077)
-    with db() as c:
-        c.execute("PRAGMA journal_mode=WAL")
-        c.executescript(SCHEMA)
+    key_path = vault_mod.resolve_master_key_path()
+    loaded_vault = None
+    try:
+        loaded_vault = vault_mod.Vault.from_file(key_path)
+    except vault_mod.VaultKeyMissingError:
+        loaded_vault = None
+    require_vault = os.environ.get("FAMILYCHAT_REQUIRE_VAULT") == "1"
+    if require_vault and loaded_vault is None:
+        raise vault_mod.VaultKeyMissingError("FAMILYCHAT_REQUIRE_VAULT=1 exige arquivo de chave mestra.")
+    try:
+        with db() as c:
+            c.execute("PRAGMA journal_mode=WAL")
+            c.executescript(SCHEMA)
+            meta = c.execute("SELECT version,key_id,canary,created,migrated_at FROM vault_meta WHERE id=1").fetchone()
+            if loaded_vault is None:
+                if meta is not None or _has_encrypted_records(c):
+                    raise vault_mod.VaultKeyMissingError("Banco contém dados cifrados, mas a chave mestra está ausente.")
+                VAULT = None
+                return
+            if meta is not None:
+                if not hmac.compare_digest(meta["key_id"], loaded_vault.key_id):
+                    raise vault_mod.VaultKeyMismatchError("Chave mestra não corresponde ao cofre do banco.")
+                try:
+                    canary_plain = loaded_vault.decrypt_text(meta["canary"], "vault_meta", "canary", "1")
+                except vault_mod.VaultDecryptError as exc:
+                    raise vault_mod.VaultKeyMismatchError("Canário do cofre inválido para a chave informada.") from exc
+                if canary_plain != vault_mod.CANARY_PLAINTEXT:
+                    raise vault_mod.VaultKeyMismatchError("Canário do cofre divergente.")
+            else:
+                canary_ct = loaded_vault.encrypt_text(vault_mod.CANARY_PLAINTEXT, "vault_meta", "canary", "1")
+                c.execute("INSERT INTO vault_meta(id,version,key_id,canary,created,migrated_at) VALUES(1,1,?,?,?,NULL)", (loaded_vault.key_id, canary_ct, now()))
+            VAULT = loaded_vault
+    except Exception:
+        if loaded_vault is not None and VAULT is not loaded_vault:
+            loaded_vault.close()
+        raise
 def allow(key, maximum, window):
     t=time.monotonic()
     with LOCK:
@@ -348,6 +438,7 @@ def pinned_for_chat(c,uid,target):
         AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts r WHERE r.mid=m.id AND r.uid=?))""",(ca,cb,uid,uid)).fetchone()
     if row is None: return None
     d=dict(row)
+    d["body"]=dec_text(d["body"],"messages","body",d["id"])
     kind=d["media_kind"]
     body=d["body"]
     if kind=="image":
@@ -359,25 +450,32 @@ def pinned_for_chat(c,uid,target):
         preview=body[:160]
     d["preview"]=preview
     return d
-def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,limit=None):
-    if target==0:
-        where="m.target=0 AND (m.sender=? OR r.uid=?)"
-        args=(uid,uid)
-    else:
-        where="((m.sender=? AND m.target=?) OR (m.sender=? AND m.target=?))"
-        args=(uid,target,target,uid)
-    if query is not None:
-        where=f"({where}) AND instr(casefold(m.body),casefold(?))>0 AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)"
-        args=(*args,query)
-    if anchor is not None:
-        where=f"({where}) AND m.id {'>' if newer else '<='} ?"
-        args=(*args,anchor)
-    if before is not None:
-        where=f"({where}) AND m.id < ?"
-        args=(*args,before)
-    order="ASC" if newer else "DESC"
-    if limit is None: limit=50 if (anchor is not None or before is not None) else 100
-    rows=c.execute(f"""SELECT m.*,a.name AS sender_name,
+def _hydrate_message_rows(c,rows,uid):
+    items=[dict(r) for r in rows]
+    rx=reactions_for_messages(c,[item["id"] for item in items],uid)
+    for item in items:
+        item["body"]=dec_text(item["body"],"messages","body",item["id"])
+        rid=item.pop("_reply_id",None)
+        rbody_raw=item.pop("_reply_body",None)
+        rdel=bool(item.pop("_reply_deleted",0))
+        rkind=item.pop("_reply_media_kind",None)
+        if rid is None:
+            item["reply_preview"]=None
+        elif rdel:
+            item["reply_preview"]=DELETED_BODY
+        else:
+            rbody=dec_text(rbody_raw,"messages","body",rid)
+            if rkind=="image" and rbody!="📷 Imagem":
+                item["reply_preview"]="📷 "+rbody[:158]
+            else:
+                item["reply_preview"]=rbody[:160]
+        item["deleted"]=bool(item["deleted"])
+        item["edited_at"]=None if item["deleted"] else item["edited_at"]
+        item["forwarded"]=False if item["deleted"] else bool(item["forwarded"])
+        item["reply_from_group"]=bool(item["reply_from_group"])
+        item["reactions"]=rx.get(item["id"],[])
+    return items
+_MSG_SELECT_SQL="""SELECT m.*,a.name AS sender_name,
       (SELECT kind FROM attachments WHERE mid=m.id) AS media_kind,
       EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) AS deleted,
       em.edited_at AS edited_at,
@@ -390,27 +488,78 @@ def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,lim
       p.sender AS reply_sender,
       pa_acc.name AS reply_sender_name,
       (p.id IS NOT NULL AND p.target=0 AND m.target!=0) AS reply_from_group,
-      CASE
-          WHEN p.id IS NULL THEN NULL
-          WHEN EXISTS(SELECT 1 FROM deleted_messages pd WHERE pd.mid=p.id) THEN ?
-          WHEN EXISTS(SELECT 1 FROM attachments pa WHERE pa.mid=p.id AND pa.kind='image') AND p.body!='📷 Imagem'
-          THEN '📷 ' || substr(p.body,1,158)
-          ELSE substr(p.body,1,160)
-      END AS reply_preview
+      p.id AS _reply_id,
+      p.body AS _reply_body,
+      EXISTS(SELECT 1 FROM deleted_messages pd WHERE pd.mid=p.id) AS _reply_deleted,
+      (SELECT kind FROM attachments pa WHERE pa.mid=p.id) AS _reply_media_kind
       FROM messages m JOIN accounts a ON a.id=m.sender LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?
       LEFT JOIN edited_messages em ON em.mid=m.id
       LEFT JOIN messages p ON p.id=m.reply AND (p.sender=? OR EXISTS(SELECT 1 FROM receipts pr WHERE pr.mid=p.id AND pr.uid=?))
-      LEFT JOIN accounts pa_acc ON pa_acc.id=p.sender
-      WHERE {where} ORDER BY m.id {order} LIMIT {limit}""",(DELETED_BODY,uid,uid,uid,*args)).fetchall()
-    items=[dict(r) for r in (rows if newer else reversed(rows))]
-    rx=reactions_for_messages(c,[item["id"] for item in items],uid)
-    for item in items:
-        item["deleted"]=bool(item["deleted"])
-        item["edited_at"]=None if item["deleted"] else item["edited_at"]
-        item["forwarded"]=False if item["deleted"] else bool(item["forwarded"])
-        item["reply_from_group"]=bool(item["reply_from_group"])
-        item["reactions"]=rx.get(item["id"],[])
-    return items
+      LEFT JOIN accounts pa_acc ON pa_acc.id=p.sender"""
+def search_message_rows(c,uid,target,query):
+    needle=query.casefold()
+    if target==0:
+        join_sql="LEFT JOIN receipts r ON r.mid=m.id AND r.uid=?"
+        where="m.target=0 AND (m.sender=? OR r.uid=?)"
+        base_args=(uid,uid,uid)
+    else:
+        join_sql=""
+        where="((m.sender=? AND m.target=?) OR (m.sender=? AND m.target=?))"
+        base_args=(uid,target,target,uid)
+    matched_ids=[]
+    last_id=None
+    scanned=0
+    deadline=time.monotonic()+SEARCH_TIME_BUDGET_SECONDS
+    while len(matched_ids)<SEARCH_MAX_MATCHES and scanned<SEARCH_MAX_SCANNED and time.monotonic()<deadline:
+        cursor_sql=" AND m.id < ?" if last_id is not None else ""
+        args=(*base_args,last_id,SEARCH_BATCH_SIZE) if last_id is not None else (*base_args,SEARCH_BATCH_SIZE)
+        batch=c.execute(
+            f"""SELECT m.id,m.body FROM messages m {join_sql}
+                WHERE ({where}) AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id){cursor_sql}
+                ORDER BY m.id DESC LIMIT ?""",
+            args,
+        ).fetchall()
+        if not batch:
+            break
+        for row in batch:
+            last_id=row["id"]
+            scanned+=1
+            plain=dec_text(row["body"],"messages","body",row["id"])
+            if needle in plain.casefold():
+                matched_ids.append(row["id"])
+                if len(matched_ids)>=SEARCH_MAX_MATCHES:
+                    break
+            if scanned>=SEARCH_MAX_SCANNED or time.monotonic()>=deadline:
+                break
+        if len(batch)<SEARCH_BATCH_SIZE:
+            break
+    if not matched_ids:
+        return []
+    placeholders=",".join("?" for _ in matched_ids)
+    rows=c.execute(
+        f"{_MSG_SELECT_SQL} WHERE m.id IN ({placeholders}) ORDER BY m.id ASC",
+        (uid,uid,uid,*matched_ids),
+    ).fetchall()
+    return _hydrate_message_rows(c,rows,uid)
+def message_rows(c,uid,target,query=None,anchor=None,newer=False,before=None,limit=None):
+    if query is not None:
+        return search_message_rows(c,uid,target,query)
+    if target==0:
+        where="m.target=0 AND (m.sender=? OR r.uid=?)"
+        args=(uid,uid)
+    else:
+        where="((m.sender=? AND m.target=?) OR (m.sender=? AND m.target=?))"
+        args=(uid,target,target,uid)
+    if anchor is not None:
+        where=f"({where}) AND m.id {'>' if newer else '<='} ?"
+        args=(*args,anchor)
+    if before is not None:
+        where=f"({where}) AND m.id < ?"
+        args=(*args,before)
+    order="ASC" if newer else "DESC"
+    if limit is None: limit=50 if (anchor is not None or before is not None) else 100
+    rows=c.execute(f"{_MSG_SELECT_SQL} WHERE {where} ORDER BY m.id {order} LIMIT {limit}",(uid,uid,uid,*args)).fetchall()
+    return _hydrate_message_rows(c,rows if newer else list(reversed(rows)),uid)
 def message_page(c,uid,target,anchor=None,before=None,page_size=100):
     raw=message_rows(c,uid,target,anchor=anchor,before=before,limit=page_size+1)
     has_more=len(raw)>page_size
@@ -435,7 +584,9 @@ def conversations(c,uid):
         unread=c.execute(f"""SELECT COUNT(*) FROM messages m JOIN receipts r ON r.mid=m.id AND r.uid=?
             WHERE ({where}) AND r.seen=0 AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)""",(uid,*args)).fetchone()[0]
         last=dict(row) if row else None
-        if last is not None: last["deleted"]=bool(last["deleted"])
+        if last is not None:
+            last["body"]=dec_text(last["body"],"messages","body",last["id"])
+            last["deleted"]=bool(last["deleted"])
         contact.update({"last":last,"unread":unread})
     return sorted(contacts,key=lambda x:(-(x["last"]["id"] if x["last"] else 0),x["id"]!=0,x["name"].lower()))
 class Handler(BaseHTTPRequestHandler):
@@ -625,7 +776,7 @@ class Handler(BaseHTTPRequestHandler):
                         JOIN accounts a ON a.id=av.uid
                         WHERE av.uid=? AND av.uid NOT IN (SELECT uid FROM disabled_accounts)""",(target_uid,)).fetchone()
                 require(row is not None,404,"Avatar indisponível")
-                return self.send_binary(200,"image/jpeg",row["content"])
+                return self.send_binary(200,"image/jpeg",dec_blob(row["content"],"avatars","content",target_uid))
             if path=="/v1/events" and method=="GET":
                 # Deliver only events for this user; bounded long polling, no background tracking.
                 query=parse_qs(urlsplit(self.path).query)
@@ -640,7 +791,12 @@ class Handler(BaseHTTPRequestHandler):
                             FROM receipts r JOIN messages m ON m.id=r.mid JOIN accounts a ON a.id=m.sender
                             WHERE r.uid=? AND m.id>? AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id) ORDER BY m.id LIMIT 50""",(uid,after)).fetchall()
                         if rows or time.monotonic()>=deadline:
-                            return self.send_json(200,{"events":[dict(r) for r in rows]})
+                            events=[]
+                            for r in rows:
+                                d=dict(r)
+                                d["body"]=dec_text(d["body"],"messages","body",d["id"])
+                                events.append(d)
+                            return self.send_json(200,{"events":events})
                     with WAKE: WAKE.wait(timeout=min(1,max(0,deadline-time.monotonic())))
             data=self.body(1500000 if path=="/v1/send" else 300000 if path=="/v1/avatar" else 65536 if path=="/v1/edit" else 16384) if method=="POST" else {}
             notify_new_mid=None
@@ -650,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.auth(c)
                 if path=="/v1/me" and method=="GET":
                     me_row=c.execute("SELECT name FROM accounts WHERE id=?",(uid,)).fetchone()
-                    result={"admin":is_admin(c,uid),"uid":uid,"name":me_row["name"] if me_row else "","avatar_updated":avatar_updated_for(c,uid)}
+                    result={"admin":is_admin(c,uid),"uid":uid,"name":me_row["name"] if me_row else "","avatar_updated":avatar_updated_for(c,uid),"encryption_at_rest":bool(VAULT is not None)}
                 elif path=="/v1/avatar" and method=="POST":
                     require(allow("avatar:"+str(uid),20,3600),429,"Aguarde antes de alterar a foto novamente")
                     raw_b64=data.get("data")
@@ -669,7 +825,7 @@ class Handler(BaseHTTPRequestHandler):
                         prev_row=c.execute("SELECT updated FROM avatars WHERE uid=?",(uid,)).fetchone()
                         prev=prev_row["updated"] if prev_row is not None else None
                         ts=max(now(),(prev+1) if prev is not None else 0)
-                        c.execute("INSERT INTO avatars(uid,content,updated) VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET content=excluded.content,updated=excluded.updated",(uid,raw,ts))
+                        c.execute("INSERT INTO avatars(uid,content,updated) VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET content=excluded.content,updated=excluded.updated",(uid,enc_blob(raw,"avatars","content",uid),ts))
                         result={"ok":True,"avatar_updated":ts}
                 elif path=="/v1/typing" and method=="POST":
                     require(allow("typing:"+str(uid),120,60),429,"Muitas solicitações")
@@ -698,8 +854,11 @@ class Handler(BaseHTTPRequestHandler):
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
                     session=digest(self.auth_token())
+                    rid=digest(endpoint)
+                    enc_p256dh=enc_text(keys["p256dh"],"push_subscriptions","p256dh",rid)
+                    enc_auth=enc_text(keys["auth"],"push_subscriptions","auth",rid)
                     c.execute("DELETE FROM push_subscriptions WHERE session=? AND endpoint!=?",(session,endpoint))
-                    c.execute("INSERT INTO push_subscriptions VALUES(?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,p256dh=excluded.p256dh,auth=excluded.auth",(endpoint,session,keys["p256dh"],keys["auth"]))
+                    c.execute("INSERT INTO push_subscriptions VALUES(?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET session=excluded.session,p256dh=excluded.p256dh,auth=excluded.auth",(endpoint,session,enc_p256dh,enc_auth))
                     result={"ok":True}
                 elif path=="/v1/push/unsubscribe" and method=="POST":
                     c.execute("DELETE FROM push_subscriptions WHERE endpoint=? AND session=?",(data.get("endpoint"),digest(self.auth_token())))
@@ -807,7 +966,12 @@ class Handler(BaseHTTPRequestHandler):
                         AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)
                         AND m.sender NOT IN (SELECT uid FROM disabled_accounts)
                         ORDER BY m.id DESC LIMIT 50""",(uid,now()-86400)).fetchall()
-                    result={"pending":[dict(r) for r in rows]}
+                    pending=[]
+                    for r in rows:
+                        d=dict(r)
+                        d["body"]=dec_text(d["body"],"messages","body",d["id"])
+                        pending.append(d)
+                    result={"pending":pending}
                 elif path=="/v1/reply-requests" and method=="GET":
                     # A sender sees their own requests and recipient receipts; a recipient
                     # sees only their own receipt, never another member's private status.
@@ -819,21 +983,31 @@ class Handler(BaseHTTPRequestHandler):
                         JOIN accounts a ON a.id=m.sender JOIN accounts b ON b.id=r.uid
                         WHERE m.important=1 AND {}=? AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)
                         ORDER BY (r.replied>0),m.id DESC,r.uid LIMIT 100"""
-                    sent=c.execute(query.format("m.sender"),(uid,)).fetchall()
-                    received=c.execute(query.format("r.uid"),(uid,)).fetchall()
-                    result={"sent":[dict(r) for r in sent],"received":[dict(r) for r in received]}
+                    sent=[]
+                    for r in c.execute(query.format("m.sender"),(uid,)).fetchall():
+                        d=dict(r)
+                        d["body"]=dec_text(d["body"],"messages","body",d["id"])
+                        sent.append(d)
+                    received=[]
+                    for r in c.execute(query.format("r.uid"),(uid,)).fetchall():
+                        d=dict(r)
+                        d["body"]=dec_text(d["body"],"messages","body",d["id"])
+                        received.append(d)
+                    result={"sent":sent,"received":received}
                 elif path=="/v1/media" and method=="POST":
                     mid=integer(data.get("id"),1)
                     row=c.execute("""SELECT a.kind,a.content FROM attachments a JOIN messages m ON m.id=a.mid
                         WHERE a.mid=? AND NOT EXISTS(SELECT 1 FROM deleted_messages dm WHERE dm.mid=m.id)
                         AND (m.sender=? OR EXISTS(SELECT 1 FROM receipts WHERE mid=m.id AND uid=?))""",(mid,uid,uid)).fetchone()
                     require(row is not None,404,"Mídia indisponível")
-                    result={"kind":row["kind"],"data":base64.b64encode(row["content"]).decode("ascii")}
+                    raw=dec_blob(row["content"],"attachments","content",mid)
+                    result={"kind":row["kind"],"data":base64.b64encode(raw).decode("ascii")}
                 elif path=="/v1/search" and method=="POST":
+                    require(allow("search:"+str(uid),30,60),429,"Muitas buscas")
                     target=integer(data.get("target"))
                     query=data.get("query")
                     require(target!=uid and isinstance(query,str) and 1<=len(query.strip())<=120)
-                    result={"messages":message_rows(c,uid,target,query.strip())}
+                    result={"messages":search_message_rows(c,uid,target,query.strip())}
                 elif path=="/v1/history" and method=="POST":
                     target=integer(data.get("target"))
                     require(target!=uid)
@@ -889,7 +1063,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not msg["deleted"]:
                         ts=now()
                         c.execute("INSERT INTO deleted_messages(mid,deleted_at) VALUES(?,?)",(mid,ts))
-                        c.execute("UPDATE messages SET body=?,important=0 WHERE id=?",(DELETED_BODY,mid))
+                        c.execute("UPDATE messages SET body=?,important=0 WHERE id=?",(enc_text(DELETED_BODY,"messages","body",mid),mid))
                         c.execute("UPDATE receipts SET delivered=MAX(delivered,?),seen=MAX(seen,?) WHERE mid=?",(ts,ts,mid))
                         c.execute("DELETE FROM attachments WHERE mid=?",(mid,))
                         c.execute("DELETE FROM reactions WHERE mid=?",(mid,))
@@ -922,8 +1096,9 @@ class Handler(BaseHTTPRequestHandler):
                         new_body=cleaned or "📷 Imagem"
                     ts=now()
                     require(ts-msg["created"]<=EDIT_WINDOW_SECONDS,409,"Prazo de 15 minutos para edição expirado")
-                    if new_body!=msg["body"]:
-                        c.execute("UPDATE messages SET body=? WHERE id=?",(new_body,mid))
+                    old_body=dec_text(msg["body"],"messages","body",mid)
+                    if new_body!=old_body:
+                        c.execute("UPDATE messages SET body=? WHERE id=?",(enc_text(new_body,"messages","body",mid),mid))
                         c.execute("INSERT INTO edited_messages(mid,edited_at) VALUES(?,?) ON CONFLICT(mid) DO UPDATE SET edited_at=excluded.edited_at",(mid,ts))
                         edited_at=ts
                     else:
@@ -951,12 +1126,15 @@ class Handler(BaseHTTPRequestHandler):
                     require(not src["deleted"],409,"Mensagem apagada")
                     recipients=[r[0] for r in c.execute("SELECT id FROM accounts WHERE id!=? AND (?=0 OR id=?) AND id NOT IN (SELECT uid FROM disabled_accounts)",(uid,target,target))]
                     require(bool(recipients),404,"Nenhum destinatário")
+                    src_body=dec_text(src["body"],"messages","body",source_id)
+                    src_content=dec_blob(src["content"],"attachments","content",source_id) if src["kind"] is not None else None
+                    new_mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,0,NULL,?,?)",(uid,target,"",now(),client)).lastrowid
+                    c.execute("UPDATE messages SET body=? WHERE id=?",(enc_text(src_body,"messages","body",new_mid),new_mid))
                     if src["kind"] is not None:
+                        enc_content=enc_blob(src_content,"attachments","content",new_mid)
                         used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
-                        require(used+len(src["content"])<=128*1048576,413,"Armazenamento de mídias cheio")
-                    new_mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,0,NULL,?,?)",(uid,target,src["body"],now(),client)).lastrowid
-                    if src["kind"] is not None:
-                        c.execute("INSERT INTO attachments VALUES(?,?,?)",(new_mid,src["kind"],src["content"]))
+                        require(used+len(enc_content)<=128*1048576,413,"Armazenamento de mídias cheio")
+                        c.execute("INSERT INTO attachments VALUES(?,?,?)",(new_mid,src["kind"],enc_content))
                     c.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)",[(new_mid,r) for r in recipients])
                     c.execute("INSERT INTO forwarded_messages(mid,source_mid) VALUES(?,?)",(new_mid,source_id))
                     result={"id":new_mid}
@@ -1058,7 +1236,9 @@ class Handler(BaseHTTPRequestHandler):
                         if previous["deleted"]:
                             require((previous["target"],previous["reply"])==(target,reply),409,"Identificador de envio já utilizado")
                             return self.send_json(200,{"id":previous["id"]})
-                        require((previous["target"],previous["body"],previous["important"],previous["reply"],previous["kind"],previous["content"])==
+                        prev_body=dec_text(previous["body"],"messages","body",previous["id"])
+                        prev_content=dec_blob(previous["content"],"attachments","content",previous["id"]) if previous["content"] is not None else None
+                        require((previous["target"],prev_body,previous["important"],previous["reply"],previous["kind"],prev_content)==
                                 (target,body.strip(),int(important),reply,kind,attachment),409,"Identificador de envio já utilizado")
                         return self.send_json(200,{"id":previous["id"]})
                     recipients=[r[0] for r in c.execute("SELECT id FROM accounts WHERE id!=? AND (?=0 OR id=?) AND id NOT IN (SELECT uid FROM disabled_accounts)",(uid,target,target))]
@@ -1085,11 +1265,13 @@ class Handler(BaseHTTPRequestHandler):
                     if quick:
                         require(same_chat and reply is not None and parent["sender"]!=uid and parent["receipt_uid"] is not None and parent["important"]==1 and not important and kind is None and body.strip() in ("Estou bem 👍","OK 👍","Já vou","Estou ocupado"),400,"Resposta rápida inválida")
                     if quick: require(parent["replied"]==0,409,"Este pedido já foi respondido")
+                    mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,?,?,?,?)",(uid,target,"",int(important),reply,now(),client)).lastrowid
+                    c.execute("UPDATE messages SET body=? WHERE id=?",(enc_text(body.strip(),"messages","body",mid),mid))
                     if attachment is not None:
+                        enc_content=enc_blob(attachment,"attachments","content",mid)
                         used=c.execute("SELECT COALESCE(SUM(length(content)),0) FROM attachments").fetchone()[0]
-                        require(used+len(attachment)<=128*1048576,413,"Armazenamento de mídias cheio")
-                    mid=c.execute("INSERT INTO messages(sender,target,body,important,reply,created,client_id) VALUES(?,?,?,?,?,?,?)",(uid,target,body.strip(),int(important),reply,now(),client)).lastrowid
-                    if attachment is not None: c.execute("INSERT INTO attachments VALUES(?,?,?)",(mid,kind,attachment))
+                        require(used+len(enc_content)<=128*1048576,413,"Armazenamento de mídias cheio")
+                        c.execute("INSERT INTO attachments VALUES(?,?,?)",(mid,kind,enc_content))
                     c.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)",[(mid,r) for r in recipients])
                     if reply is not None and parent["sender"]!=uid: c.execute("UPDATE receipts SET replied=CASE WHEN replied=0 THEN ? ELSE replied END,seen=MAX(seen,?),delivered=MAX(delivered,?) WHERE uid=? AND mid=?",(now(),now(),now(),uid,reply))
                     result={"id":mid}
@@ -1142,19 +1324,233 @@ def backup_loop(directory):
             print("FamilyChat: falha na rotina de backup; tentar novamente em uma hora",flush=True)
             time.sleep(3600)
 
+def migrate_encryption(batch_size=None):
+    if VAULT is None:
+        raise vault_mod.VaultKeyMissingError("Cofre inativo; configure a chave mestra antes de migrar.")
+    from backup import check_database
+    from contextlib import closing
+    with closing(sqlite3.connect(DB, timeout=10)) as chk:
+        chk.execute("PRAGMA foreign_keys=ON")
+        check_database(chk)
+    if batch_size is not None:
+        clamped = max(10, min(2000, int(batch_size)))
+        sizes = {
+            "push_keys": 1,
+            "push_subscriptions": clamped,
+            "messages": clamped,
+            "attachments": clamped,
+            "avatars": clamped,
+        }
+    else:
+        sizes = {
+            "push_keys": 1,
+            "push_subscriptions": 200,
+            "messages": 200,
+            "attachments": 10,
+            "avatars": 25,
+        }
+    counts = {
+        name: {"migrated": 0, "already_encrypted": 0}
+        for name in ("push_keys", "push_subscriptions", "messages", "attachments", "avatars")
+    }
+
+    # 1. push_keys
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        rows = c.execute("SELECT id,pem FROM push_keys ORDER BY id ASC").fetchall()
+        for r in rows:
+            rid = str(r["id"])
+            if vault_mod.is_encrypted_text(r["pem"]):
+                VAULT.decrypt_text(r["pem"], "push_keys", "pem", rid)
+                counts["push_keys"]["already_encrypted"] += 1
+            else:
+                enc = VAULT.encrypt_text(r["pem"], "push_keys", "pem", rid)
+                c.execute("UPDATE push_keys SET pem=? WHERE id=?", (enc, r["id"]))
+                counts["push_keys"]["migrated"] += 1
+
+    # 2. push_subscriptions
+    last_rowid = 0
+    while True:
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            rows = c.execute(
+                "SELECT rowid,endpoint,p256dh,auth FROM push_subscriptions WHERE rowid>? ORDER BY rowid ASC LIMIT ?",
+                (last_rowid, sizes["push_subscriptions"]),
+            ).fetchall()
+            if not rows:
+                break
+            for r in rows:
+                last_rowid = r["rowid"]
+                rid = digest(r["endpoint"])
+                p256dh_enc = vault_mod.is_encrypted_text(r["p256dh"])
+                auth_enc = vault_mod.is_encrypted_text(r["auth"])
+                if p256dh_enc:
+                    VAULT.decrypt_text(r["p256dh"], "push_subscriptions", "p256dh", rid)
+                    new_p256dh = r["p256dh"]
+                else:
+                    new_p256dh = VAULT.encrypt_text(r["p256dh"], "push_subscriptions", "p256dh", rid)
+                if auth_enc:
+                    VAULT.decrypt_text(r["auth"], "push_subscriptions", "auth", rid)
+                    new_auth = r["auth"]
+                else:
+                    new_auth = VAULT.encrypt_text(r["auth"], "push_subscriptions", "auth", rid)
+                if p256dh_enc and auth_enc:
+                    counts["push_subscriptions"]["already_encrypted"] += 1
+                else:
+                    c.execute(
+                        "UPDATE push_subscriptions SET p256dh=?,auth=? WHERE endpoint=?",
+                        (new_p256dh, new_auth, r["endpoint"]),
+                    )
+                    counts["push_subscriptions"]["migrated"] += 1
+            if len(rows) < sizes["push_subscriptions"]:
+                break
+
+    # 3. messages
+    last_id = 0
+    while True:
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            rows = c.execute(
+                "SELECT id,body FROM messages WHERE id>? ORDER BY id ASC LIMIT ?",
+                (last_id, sizes["messages"]),
+            ).fetchall()
+            if not rows:
+                break
+            for r in rows:
+                last_id = r["id"]
+                rid = str(r["id"])
+                if vault_mod.is_encrypted_text(r["body"]):
+                    VAULT.decrypt_text(r["body"], "messages", "body", rid)
+                    counts["messages"]["already_encrypted"] += 1
+                else:
+                    enc = VAULT.encrypt_text(r["body"], "messages", "body", rid)
+                    c.execute("UPDATE messages SET body=? WHERE id=?", (enc, r["id"]))
+                    counts["messages"]["migrated"] += 1
+            if len(rows) < sizes["messages"]:
+                break
+
+    # 4. attachments
+    last_mid = 0
+    while True:
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            rows = c.execute(
+                "SELECT mid,content FROM attachments WHERE mid>? ORDER BY mid ASC LIMIT ?",
+                (last_mid, sizes["attachments"]),
+            ).fetchall()
+            if not rows:
+                break
+            for r in rows:
+                last_mid = r["mid"]
+                rid = str(r["mid"])
+                if vault_mod.is_encrypted_blob(r["content"]):
+                    VAULT.decrypt_blob(r["content"], "attachments", "content", rid)
+                    counts["attachments"]["already_encrypted"] += 1
+                else:
+                    enc = VAULT.encrypt_blob(r["content"], "attachments", "content", rid)
+                    c.execute("UPDATE attachments SET content=? WHERE mid=?", (enc, r["mid"]))
+                    counts["attachments"]["migrated"] += 1
+            if len(rows) < sizes["attachments"]:
+                break
+
+    # 5. avatars
+    last_uid = 0
+    while True:
+        with db() as c:
+            c.execute("BEGIN IMMEDIATE")
+            rows = c.execute(
+                "SELECT uid,content FROM avatars WHERE uid>? ORDER BY uid ASC LIMIT ?",
+                (last_uid, sizes["avatars"]),
+            ).fetchall()
+            if not rows:
+                break
+            for r in rows:
+                last_uid = r["uid"]
+                rid = str(r["uid"])
+                if vault_mod.is_encrypted_blob(r["content"]):
+                    VAULT.decrypt_blob(r["content"], "avatars", "content", rid)
+                    counts["avatars"]["already_encrypted"] += 1
+                else:
+                    enc = VAULT.encrypt_blob(r["content"], "avatars", "content", rid)
+                    c.execute("UPDATE avatars SET content=? WHERE uid=?", (enc, r["uid"]))
+                    counts["avatars"]["migrated"] += 1
+            if len(rows) < sizes["avatars"]:
+                break
+
+    ts = now()
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        c.execute("UPDATE vault_meta SET migrated_at=? WHERE id=1", (ts,))
+    with closing(sqlite3.connect(DB, timeout=10)) as chk:
+        chk.execute("PRAGMA foreign_keys=ON")
+        check_database(chk)
+    return {
+        "vault_active": True,
+        "key_id_prefix": VAULT.key_id_prefix,
+        "migrated_at": ts,
+        "tables": counts,
+    }
+
+
+def encryption_status():
+    counts = {
+        name: {"encrypted": 0, "plaintext": 0}
+        for name in ("push_keys", "push_subscriptions", "messages", "attachments", "avatars")
+    }
+    meta = None
+    with db() as c:
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='vault_meta'").fetchone():
+            meta = c.execute("SELECT key_id,migrated_at FROM vault_meta WHERE id=1").fetchone()
+        for r in c.execute("SELECT pem FROM push_keys"):
+            k = "encrypted" if vault_mod.is_encrypted_text(r["pem"]) else "plaintext"
+            counts["push_keys"][k] += 1
+        for r in c.execute("SELECT p256dh,auth FROM push_subscriptions"):
+            k = "encrypted" if (vault_mod.is_encrypted_text(r["p256dh"]) and vault_mod.is_encrypted_text(r["auth"])) else "plaintext"
+            counts["push_subscriptions"][k] += 1
+        for r in c.execute("SELECT body FROM messages"):
+            k = "encrypted" if vault_mod.is_encrypted_text(r["body"]) else "plaintext"
+            counts["messages"][k] += 1
+        for r in c.execute("SELECT content FROM attachments"):
+            k = "encrypted" if vault_mod.is_encrypted_blob(r["content"]) else "plaintext"
+            counts["attachments"][k] += 1
+        for r in c.execute("SELECT content FROM avatars"):
+            k = "encrypted" if vault_mod.is_encrypted_blob(r["content"]) else "plaintext"
+            counts["avatars"][k] += 1
+    return {
+        "vault_active": VAULT is not None,
+        "key_id_prefix": VAULT.key_id_prefix if VAULT is not None else (meta["key_id"][:8] if meta else None),
+        "migrated_at": meta["migrated_at"] if meta else None,
+        "tables": counts,
+    }
+
+
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("action",choices=["serve","invite","invite-admin","promote-admin","revoke","init","recovery","backup"])
+    parser.add_argument("action",choices=["serve","invite","invite-admin","promote-admin","revoke","init","recovery","backup","migrate-encryption","encryption-status"])
     parser.add_argument("email",nargs="?")
     parser.add_argument("--backup-dir",type=Path,default=DB.parent/"backups")
+    parser.add_argument("--batch-size",type=int,default=None)
     parser.add_argument("--port",type=int,default=7861)
     parser.add_argument("--host",default="127.0.0.1",choices=["127.0.0.1","0.0.0.0"])
     args=parser.parse_args()
+    if args.action=="backup":
+        from backup import verified_backup
+        print(verified_backup(DB,args.backup_dir))
+        return
+    if args.action=="encryption-status":
+        try:
+            init()
+        except vault_mod.VaultKeyMissingError:
+            close_vault()
+        print(json.dumps(encryption_status(),ensure_ascii=False))
+        return
     init()
     if args.action=="serve":
         threading.Thread(target=backup_loop,args=(args.backup_dir,),daemon=True).start()
         threading.Thread(target=push_worker,daemon=True).start()
         Server((args.host,args.port),Handler).serve_forever()
+    elif args.action=="migrate-encryption":
+        print(json.dumps(migrate_encryption(batch_size=args.batch_size),ensure_ascii=False))
     elif args.action in ("invite","invite-admin"):
         mail=email(args.email)
         with db() as c:
@@ -1171,9 +1567,6 @@ def main():
             row=c.execute("SELECT id FROM accounts WHERE email=? AND id NOT IN (SELECT uid FROM disabled_accounts)",(mail,)).fetchone()
             if not row or c.execute("SELECT 1 FROM administrators").fetchone() or c.execute("SELECT 1 FROM admin_bootstrap").fetchone(): parser.error("Conta inexistente ou administrador já configurado")
             c.execute("INSERT INTO administrators VALUES(?)",(row["id"],))
-    elif args.action=="backup":
-        from backup import verified_backup
-        print(verified_backup(DB,args.backup_dir))
     elif args.action=="recovery":
         mail=email(args.email)
         with db() as c:

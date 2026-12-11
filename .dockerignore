@@ -2,6 +2,7 @@
 !Dockerfile
 !server/
 !server/server.py
+!server/vault.py
 !server/backup.py
 !server/web/
 !server/web/**

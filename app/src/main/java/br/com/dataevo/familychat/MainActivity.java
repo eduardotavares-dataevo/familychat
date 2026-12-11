@@ -110,6 +110,7 @@ public class MainActivity extends Activity {
     final java.util.HashSet<String> loadingAvatars=new java.util.HashSet<>();
     final java.util.HashMap<Long,Long> avatarVersions=new java.util.HashMap<>();
     String myName="";
+    boolean serverEncryptedAtRest=false;
     long myAvatarUpdated=0;
     File pendingCameraFile=null;
     boolean pendingCameraForAvatar=false;
@@ -412,7 +413,7 @@ public class MainActivity extends Activity {
         if(pendingCameraFile!=null){pendingCameraFile.delete();pendingCameraFile=null;}
         pendingCameraForAvatar=false;
         CaptureProvider.clearCache(this);
-        myName="";myAvatarUpdated=0;avatarCache.evictAll();loadingAvatars.clear();avatarVersions.clear();
+        myName="";myAvatarUpdated=0;serverEncryptedAtRest=false;avatarCache.evictAll();loadingAvatars.clear();avatarVersions.clear();
         settingsAvatarSlot=null;settingsRemoveAvatarBtn=null;
         chatSubtitle=null;chatAvatarSlot=null;scrollBottomBtn=null;
         currentPinned=null;pinnedBanner=null;pinnedBannerAuthor=null;pinnedBannerPreview=null;
@@ -424,7 +425,7 @@ public class MainActivity extends Activity {
         Api.clear(this);auth(false);
     }
     void auth(boolean register){
-        logged=false;listing=false;busy=false;messages=null;scroll=null;input=null;important=null;replyBar=null;replyBarAuthor=null;replyBarPreview=null;currentPinned=null;pinnedBanner=null;pinnedBannerAuthor=null;pinnedBannerPreview=null;chatSubtitle=null;chatAvatarSlot=null;scrollBottomBtn=null;settingsAvatarSlot=null;settingsRemoveAvatarBtn=null;attachButton=null;micButton=null;sendButton=null;clearReplyTarget();historySnapshot=new JSONArray();listJson="";imageCache.evictAll();loadingImages.clear();avatarCache.evictAll();loadingAvatars.clear();avatarVersions.clear();myName="";myAvatarUpdated=0;pendingSaveBytes=null;savingImage=false;choosingImage=false;clearChatTransientState();stopAudio();page();root.setBackgroundColor(BG);
+        logged=false;listing=false;busy=false;messages=null;scroll=null;input=null;important=null;replyBar=null;replyBarAuthor=null;replyBarPreview=null;currentPinned=null;pinnedBanner=null;pinnedBannerAuthor=null;pinnedBannerPreview=null;chatSubtitle=null;chatAvatarSlot=null;scrollBottomBtn=null;settingsAvatarSlot=null;settingsRemoveAvatarBtn=null;attachButton=null;micButton=null;sendButton=null;clearReplyTarget();historySnapshot=new JSONArray();listJson="";imageCache.evictAll();loadingImages.clear();avatarCache.evictAll();loadingAvatars.clear();avatarVersions.clear();myName="";myAvatarUpdated=0;serverEncryptedAtRest=false;pendingSaveBytes=null;savingImage=false;choosingImage=false;clearChatTransientState();stopAudio();page();root.setBackgroundColor(BG);
         ScrollView loginScroll=new ScrollView(this);loginScroll.setFillViewport(true);
         LinearLayout authWrap=vertical();authWrap.setGravity(Gravity.CENTER);
         LinearLayout form=vertical();form.setPadding(dp(16),dp(16),dp(16),dp(16));
@@ -845,11 +846,12 @@ public class MainActivity extends Activity {
         io.execute(()->{try{
             JSONObject me=Api.callSession(this,"/v1/me",null,session);
             boolean allowed=me.optBoolean("admin");
+            boolean encRest=me.optBoolean("encryption_at_rest",false);
             String nameVal=me.optString("name","");
             long avVal=me.optLong("avatar_updated",0);
             long uid=Api.prefs(this).getLong("uid",0);
             Api.cacheRole(this,session,allowed);
-            runOnUiThread(()->{if(logged&&session.equals(Api.token(this))){myName=nameVal;myAvatarUpdated=avVal;avatarVersions.put(uid,avVal);refreshSettingsAvatar();if(listing&&conversationRows==current)admin[0]=allowed;}});
+            runOnUiThread(()->{if(logged&&session.equals(Api.token(this))){myName=nameVal;myAvatarUpdated=avVal;serverEncryptedAtRest=encRest;avatarVersions.put(uid,avVal);refreshSettingsAvatar();if(listing&&conversationRows==current)admin[0]=allowed;}});
         }catch(Exception ignored){}});
         loadConversations();
     }
@@ -886,6 +888,9 @@ public class MainActivity extends Activity {
         try{version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(PackageManager.NameNotFoundException e){version="Indisponível";}
         TextView installed=text("Versão "+version,16);installed.setGravity(Gravity.CENTER);panel.addView(installed,new LinearLayout.LayoutParams(-1,-2));
         TextView date=text("Data da versão: "+getString(R.string.familychat_release_date),14);date.setGravity(Gravity.CENTER);date.setTextColor(MUTED);date.setPadding(0,dp(8),0,0);panel.addView(date,new LinearLayout.LayoutParams(-1,-2));
+        if(serverEncryptedAtRest){
+            TextView enc=text("Proteção no servidor: dados cifrados em repouso",13);enc.setGravity(Gravity.CENTER);enc.setTextColor(MUTED);enc.setPadding(0,dp(8),0,0);panel.addView(enc,new LinearLayout.LayoutParams(-1,-2));
+        }
         showTracked(new AlertDialog.Builder(this).setTitle("Sobre").setView(panel).setPositiveButton("Fechar",null).create());
     }
     void checkUpdate(){
