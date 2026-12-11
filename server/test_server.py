@@ -17,6 +17,7 @@ class FamilyChatTest(unittest.TestCase):
         self.original_apk=server.APK
         server.APK=Path(self.tmp.name)/"familychat.apk"
         server.LIMITS.clear()
+        server.TYPING.clear()
         server.init()
         self.http=server.Server(("127.0.0.1",0),server.Handler)
         self.thread=threading.Thread(target=self.http.serve_forever,daemon=True)
@@ -910,5 +911,120 @@ class FamilyChatTest(unittest.TestCase):
         self.assertEqual(fk_issues,[])
         bkp=verified_backup(server.DB,Path(self.tmp.name)/"backups")
         self.assertTrue(bkp.is_file())
+
+    def test_avatar_upload_get_remove_privacy_limits_and_backup(self):
+        import base64
+        from backup import verified_backup
+        a,ta=self.account("av-a@example.com","Ana")
+        b,tb=self.account("av-b@example.com","Bruno")
+        c,tc=self.account("av-c@example.com","Carla")
+        with server.db() as conn:
+            conn.execute("INSERT INTO administrators(uid) VALUES(?)",(a,))
+        # Inicialmente sem avatar
+        st,me_a=self.call("/v1/me",token=ta)
+        self.assertEqual(st,200); self.assertEqual(me_a["name"],"Ana"); self.assertEqual(me_a["avatar_updated"],0)
+        def get_raw(path,headers=None):
+            req=Request(self.url+path,headers=headers or {})
+            try:
+                with urlopen(req,timeout=15) as r: return r.status,r.read(),r.headers
+            except HTTPError as e: return e.code,e.read(),e.headers
+        self.assertEqual(get_raw(f"/v1/avatar/{a}")[0],401)
+        self.assertEqual(get_raw(f"/v1/avatar/{a}",{"Authorization":"Bearer "+tb})[0],404)
+        # Rejeita base64 inválido, não-JPEG e > 192 KB
+        self.assertEqual(self.call("/v1/avatar",{"data":"!!!not-base64!!!"},ta)[0],400)
+        self.assertEqual(self.call("/v1/avatar",{"data":base64.b64encode(b"\x89PNG\r\n\x1a\n1234").decode()},ta)[0],400)
+        big_jpg=b"\xff\xd8\xff"+b"\x00"*(server.AVATAR_MAX_BYTES)+b"\xff\xd9"
+        self.assertEqual(self.call("/v1/avatar",{"data":base64.b64encode(big_jpg).decode()},ta)[0],413)
+        # Upload JPEG válido e atualização monotônica
+        jpg1=b"\xff\xd8\xff\xe0"+b"\x11"*64+b"\xff\xd9"
+        jpg2=b"\xff\xd8\xff\xe0"+b"\x22"*64+b"\xff\xd9"
+        st,up1=self.call("/v1/avatar",{"data":base64.b64encode(jpg1).decode()},ta)
+        self.assertEqual(st,200); self.assertTrue(up1["ok"]); self.assertGreater(up1["avatar_updated"],0)
+        st,up2=self.call("/v1/avatar",{"data":base64.b64encode(jpg2).decode()},ta)
+        self.assertEqual(st,200); self.assertGreater(up2["avatar_updated"],up1["avatar_updated"])
+        ts=up2["avatar_updated"]
+        # GET autenticado (Android Bearer e Web Cookie + headers)
+        st,body,hdrs=get_raw(f"/v1/avatar/{a}?v={ts}",{"Authorization":"Bearer "+tb})
+        self.assertEqual(st,200); self.assertEqual(body,jpg2)
+        self.assertEqual(hdrs["Content-Type"],"image/jpeg")
+        self.assertEqual(hdrs["Cache-Control"],"private, no-store")
+        self.assertEqual(hdrs["X-Content-Type-Options"],"nosniff")
+        # X-FamilyChat-Uid divergente -> 401; Sec-Fetch-Site cross-site -> 403
+        self.assertEqual(get_raw(f"/v1/avatar/{a}",{"Authorization":"Bearer "+tb,"X-FamilyChat-Uid":str(a)})[0],401)
+        self.assertEqual(get_raw(f"/v1/avatar/{a}",{"X-FamilyChat-Web":"1","Sec-Fetch-Site":"cross-site"})[0],403)
+        # Campos aditivos em /v1/me, /v1/people, /v1/conversations e /v1/history
+        self.assertEqual(self.call("/v1/me",token=ta)[1]["avatar_updated"],ts)
+        people_b=self.call("/v1/people",token=tb)[1]["people"]
+        self.assertEqual(next(p for p in people_b if p["id"]==a)["avatar_updated"],ts)
+        convs_b=self.call("/v1/conversations",token=tb)[1]["conversations"]
+        grp=next(x for x in convs_b if x["id"]==0)
+        self.assertEqual(grp["avatar_updated"],0); self.assertNotIn("typing",grp)
+        dm_a=next(x for x in convs_b if x["id"]==a)
+        self.assertEqual(dm_a["avatar_updated"],ts); self.assertNotIn("typing",dm_a)
+        self.assertEqual(self.call("/v1/history",{"target":a},tb)[1]["avatar_updated"],ts)
+        self.assertEqual(self.call("/v1/history",{"target":0},tb)[1]["avatar_updated"],0)
+        # Membro bloqueado -> 404 no GET /v1/avatar
+        self.assertEqual(self.call("/v1/avatar",{"data":base64.b64encode(jpg1).decode()},tc)[0],200)
+        self.assertEqual(self.call("/v1/admin/member",{"id":c,"disabled":True},ta)[0],200)
+        self.assertEqual(get_raw(f"/v1/avatar/{c}",{"Authorization":"Bearer "+tb})[0],404)
+        # Backup e integridade de tabelas
+        bkp=verified_backup(server.DB,Path(self.tmp.name)/"backups-av")
+        self.assertTrue(bkp.is_file())
+        with server.db() as conn:
+            self.assertEqual([r["name"] for r in conn.execute("PRAGMA table_info(messages)").fetchall()],["id","sender","target","body","important","reply","created","client_id"])
+            self.assertEqual([r["name"] for r in conn.execute("PRAGMA table_info(attachments)").fetchall()],["mid","kind","content"])
+            self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(),[])
+        # Remover avatar
+        st,rm=self.call("/v1/avatar",{"data":""},ta)
+        self.assertEqual(st,200); self.assertEqual(rm["avatar_updated"],0)
+        self.assertEqual(get_raw(f"/v1/avatar/{a}",{"Authorization":"Bearer "+tb})[0],404)
+
+    def test_typing_ephemeral_isolation_ttl_cleanup_and_no_push(self):
+        from unittest.mock import patch
+        a,ta=self.account("tp-a@example.com","Ana")
+        b,tb=self.account("tp-b@example.com","Bruno")
+        c,tc=self.account("tp-c@example.com","Carla")
+        with server.db() as conn:
+            conn.execute("INSERT INTO administrators(uid) VALUES(?)",(a,))
+        # Validações básicas
+        self.assertEqual(self.call("/v1/typing",{"target":a,"state":"typing"},ta)[0],400)
+        self.assertEqual(self.call("/v1/typing",{"target":0,"state":"invalid"},ta)[0],400)
+        self.assertEqual(self.call("/v1/typing",{"target":99999,"state":"typing"},ta)[0],404)
+        # Não enfileira push
+        while not server.PUSH_QUEUE.empty():
+            server.PUSH_QUEUE.get_nowait(); server.PUSH_QUEUE.task_done()
+        self.assertEqual(self.call("/v1/typing",{"target":b,"state":"typing"},ta)[0],200)
+        self.assertTrue(server.PUSH_QUEUE.empty())
+        # Isolamento DM: Bruno vê Ana, Ana não se vê, Carla não vê e grupo não vê
+        self.assertEqual(self.call("/v1/history",{"target":a},tb)[1]["typing"],[{"uid":a,"name":"Ana","state":"typing"}])
+        self.assertEqual(self.call("/v1/history",{"target":b},ta)[1]["typing"],[])
+        self.assertEqual(self.call("/v1/history",{"target":a},tc)[1]["typing"],[])
+        self.assertEqual(self.call("/v1/history",{"target":0},tb)[1]["typing"],[])
+        # /v1/conversations nunca inclui typing
+        for conv in self.call("/v1/conversations",token=tb)[1]["conversations"]:
+            self.assertNotIn("typing",conv)
+        # /v1/send limpa typing do chat atual imediatamente
+        self.assertEqual(self.call("/v1/send",{"target":b,"body":"Oi","client_id":"tp-send-001"},ta)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":a},tb)[1]["typing"],[])
+        # Grupo: ordenação alfabética e múltiplos estados (recording + typing)
+        self.assertEqual(self.call("/v1/typing",{"target":0,"state":"recording"},tc)[0],200)
+        self.assertEqual(self.call("/v1/typing",{"target":0,"state":"typing"},tb)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":0},ta)[1]["typing"],[
+            {"uid":b,"name":"Bruno","state":"typing"},
+            {"uid":c,"name":"Carla","state":"recording"},
+        ])
+        # Logout limpa todas as entradas de typing do usuário
+        self.assertEqual(self.call("/v1/logout",{},tb)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":0},ta)[1]["typing"],[{"uid":c,"name":"Carla","state":"recording"}])
+        # Bloquear membro limpa typing imediatamente
+        self.assertEqual(self.call("/v1/admin/member",{"id":c,"disabled":True},ta)[0],200)
+        self.assertEqual(self.call("/v1/history",{"target":0},ta)[1]["typing"],[])
+        # Expiração por TTL (6.0s)
+        d,td=self.account("tp-d@example.com","Daniel")
+        base_t=1000.0
+        with patch("server.time.monotonic",return_value=base_t):
+            self.assertEqual(self.call("/v1/typing",{"target":0,"state":"typing"},td)[0],200)
+        with patch("server.time.monotonic",return_value=base_t+server.TYPING_TTL_SECONDS+0.1):
+            self.assertEqual(self.call("/v1/history",{"target":0},ta)[1]["typing"],[])
 
 if __name__=="__main__": unittest.main()

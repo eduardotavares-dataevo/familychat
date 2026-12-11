@@ -8,7 +8,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Android-8.0%2B-3DDC84?logo=android&logoColor=white" alt="Android 8 ou superior">
-  <img src="https://img.shields.io/badge/vers%C3%A3o-1.4.0-087b66" alt="Versão 1.4.0">
+  <img src="https://img.shields.io/badge/vers%C3%A3o-1.5.0-087b66" alt="Versão 1.5.0">
   <img src="https://img.shields.io/badge/tema-dark-17272d" alt="Tema escuro">
   <img src="https://img.shields.io/badge/acesso-por%20convite-7626c9" alt="Acesso por convite">
 </p>
@@ -46,7 +46,8 @@ O acesso é restrito a contas cadastradas por convite. O aplicativo é nativo pa
 | --- | --- |
 | Grupo Família | Conversar com os integrantes da família em um único lugar. |
 | Conversas individuais | Enviar mensagens diretamente a outro integrante. |
-| Texto, imagens e áudio | Digitar, enviar fotos com legenda opcional, zoom em tela cheia e salvar no aparelho, ou gravar mensagens de voz com controle de velocidade e barra de progresso. |
+| Texto, imagens e áudio | Digitar, tirar foto direto da câmera ou escolher da galeria com legenda opcional, zoom em tela cheia e salvar no aparelho, ou gravar mensagens de voz com controle de velocidade e barra de progresso. |
+| Perfil e fluidez | Definir foto de perfil privada em Configurações, acompanhar aviso discreto de "digitando..." / "gravando áudio..." e usar o botão flutuante `↓` para voltar às mensagens novas sem perder a leitura, com layout centralizado em telas grandes. |
 | Reações e ações na mensagem | Responder qualquer mensagem (própria ou recebida) deslizando para a direita ou pelo menu, responder mensagem do grupo no privado, editar texto/legenda em até 15 minutos, encaminhar texto/foto/áudio, fixar aviso no topo da conversa, reagir com 6 emojis, ver quem reagiu, copiar e apagar mensagens próprias para todos. |
 | Navegação no histórico | Carregar mensagens anteriores sem perder a rolagem e tocar em uma citação para pular direto para a mensagem original. |
 | Entrega e leitura | Acompanhar os indicadores de status das mensagens enviadas. |
@@ -76,7 +77,7 @@ A distribuição é direta, fora da Google Play. Para atualizar, baixe o APK no 
 
 No aplicativo, use **⋮ → Configurações → Verificar atualização do aplicativo**. A instalação continua sendo confirmada pelo Android. O APK é assinado com a mesma chave das versões anteriores.
 
-Versão oficial 1.4.0: [informações de distribuição e SHA-256](https://familychat.dataevo.com.br/v1/version). Instale sobre a versão anterior. O histórico de versões e as verificações realizadas estão em [Operação](docs/OPERACAO.md) e [Estabilidade](docs/ESTABILIDADE.md).
+Versão oficial 1.5.0: [informações de distribuição e SHA-256](https://familychat.dataevo.com.br/v1/version). Instale sobre a versão anterior. O histórico de versões e as verificações realizadas estão em [Operação](docs/OPERACAO.md) e [Estabilidade](docs/ESTABILIDADE.md).
 
 Em **⋮ → Sobre**, consulte a logomarca, o nome, a versão instalada e a data da versão, inclusive sem conexão.
 
@@ -87,7 +88,7 @@ Em **⋮ → Sobre**, consulte a logomarca, o nome, a versão instalada e a data
 3. Se aparecer, ative **Abrir como App da Web** e confirme em **Adicionar**.
 4. Abra o ícone FamilyChat e entre com sua conta ou código de convite.
 
-O PWA usa o mesmo backend, as mesmas contas e conversas do Android. O PWA reproduz o tema escuro, menu de três pontos, bolhas, fotos com legenda, zoom e opção de salvar, player de áudio com barra de progresso e velocidade (`1x`, `1.5x`, `2x`), resposta a qualquer mensagem (própria ou recebida) com gesto de deslizar, botão `↩` e barra de prévia, resposta do grupo no privado, edição de texto/legenda em até 15 minutos, encaminhamento de texto/foto/áudio, banner de aviso fixado no topo, reações com emoji, menu de ações (responder, responder no privado, editar, encaminhar, fixar/desafixar, copiar e apagar mensagem própria), paginação de mensagens anteriores, citações clicáveis com autor, busca com destaque e navegação entre resultados, solicitações de resposta, cartão central com respostas rápidas e até dois lembretes, configurações e gerenciamento familiar. Também permite gravar áudio M4A com cronômetro em navegadores compatíveis e guardar novos envios offline em uma fila criptografada no IndexedDB, por conta, enquanto o aplicativo estiver aberto ou for reaberto e autenticado. A fila não substitui um histórico completo offline após reiniciar.
+O PWA usa o mesmo backend, as mesmas contas e conversas do Android. O PWA reproduz o tema escuro (com layout centralizado em telas grandes), menu de três pontos, foto de perfil privada, bolhas, fotos da câmera ou galeria com legenda, zoom e opção de salvar, player de áudio com barra de progresso e velocidade (`1x`, `1.5x`, `2x`), aviso de "digitando..." e "gravando áudio...", botão flutuante `↓` de novas mensagens, resposta a qualquer mensagem (própria ou recebida) com gesto de deslizar, botão `↩` e barra de prévia, resposta do grupo no privado, edição de texto/legenda em até 15 minutos, encaminhamento de texto/foto/áudio, banner de aviso fixado no topo, reações com emoji, menu de ações (responder, responder no privado, editar, encaminhar, fixar/desafixar, copiar e apagar mensagem própria), paginação de mensagens anteriores, citações clicáveis com autor, busca com destaque e navegação entre resultados, solicitações de resposta, cartão central com respostas rápidas e até dois lembretes, configurações e gerenciamento familiar. Também permite gravar áudio M4A com cronômetro em navegadores compatíveis e guardar novos envios offline em uma fila criptografada no IndexedDB, por conta, enquanto o aplicativo estiver aberto ou for reaberto e autenticado. A fila não substitui um histórico completo offline após reiniciar.
 
 Para receber notificações com o aplicativo fechado, instale-o na tela inicial (iOS/iPadOS 16.4 ou superior), entre na conta e ative **⋮ → Configurações → Notificações e contador no ícone**, autorizando a solicitação do sistema. Cada nova mensagem não lida pode gerar uma notificação do sistema sem revelar o conteúdo privado. O emblema numérico no ícone é atualizado com o total de mensagens não lidas, inclusive durante o recebimento de Web Push em segundo plano, e é reduzido ou removido ao ler as mensagens. Em Ajustes do iOS, permita notificações, emblemas, central de notificações e banners conforme sua preferência. Se ler em outro aparelho, o emblema é reconciliado quando o PWA é aberto novamente ou recebe outro push. Ao abrir o FamilyChat, o cartão central é exibido para solicitações ainda pendentes, de acordo com a política de lembretes. O iOS não permite que um PWA desenhe o cartão por cima de outros aplicativos. Não há garantia de entrega quando o sistema limita as notificações, e a entrega em iPhone físico, gravação de voz e aparência final no Safari ainda precisam de validação no aparelho.
 
@@ -119,7 +120,8 @@ Mantenha o código e a senha em privado. O convite é de uso único.
 Na tela **Conversas**, toque em **Família** para falar no grupo ou no nome de um integrante para conversar individualmente. A seta de voltar retorna à lista.
 
 - **Texto:** digite no campo Mensagem e toque no botão de envio.
-- **Imagem:** toque no botão +, selecione uma foto, confira a prévia, adicione uma legenda opcional e confirme o envio. Toque na imagem recebida para abrir em tela cheia com zoom e opção de salvar no aparelho.
+- **Imagem:** toque no botão `+`, escolha **Tirar foto** ou **Escolher da galeria**, confira a prévia, adicione uma legenda opcional e confirme o envio. Toque na imagem recebida para abrir em tela cheia com zoom e opção de salvar no aparelho.
+- **Foto de perfil e fluidez:** em **⋮ → Configurações**, defina, troque ou remova sua foto de perfil privada. Dentro das conversas, o cabeçalho mostra quando alguém está digitando ou gravando áudio, e o botão flutuante **↓** aparece quando você lê mensagens antigas para voltar rapidamente às novas mensagens.
 - **Áudio:** com o campo de texto vazio, toque no microfone, acompanhe a gravação, toque em Revisar, ouça se desejar e confirme o envio ou descarte. Na conversa, use Play/Pause, a barra de progresso e o controle de velocidade (`1x`, `1.5x`, `2x`).
 - **Busca:** toque na lupa da conversa e digite o texto. A conversa vai até a ocorrência mais recente, destaca o termo encontrado e permite navegar pelas setas entre até 100 mensagens correspondentes, incluindo mensagens antigas. O contador indica a posição na busca; feche a busca para voltar às mensagens recentes. Requer conexão.
 - **Responder, reagir e ações na mensagem:** deslize qualquer mensagem para a direita (no Android ou em telas touch no PWA), toque em **↩** no PWA, ou abra o menu de ações (toque longo no Android ou **⋯** no PWA) para responder a qualquer mensagem (inclusive suas próprias) com barra de prévia acima do campo de envio, responder uma mensagem do grupo diretamente no privado do autor, editar suas mensagens de texto ou legendas de foto em até 15 minutos, encaminhar texto, foto ou áudio para outra conversa, fixar ou desafixar um aviso no topo da conversa, reagir com emoji (`👍`, `❤️`, `😂`, `😮`, `😢`, `🙏`), ver quem reagiu, copiar o texto ou a legenda da foto, ou apagar uma mensagem própria para todos. Toque em um chip de reação para alternar rapidamente.

@@ -61,8 +61,8 @@ test('browsers without Badging API still show the system notification',async()=>
   assert.deepEqual(w.messages,['familychat-push']);
 });
 
-test('service worker uses shell cache version 140',()=>{
-  assert.match(source,/const CACHE='familychat-shell-140';/);
+test('service worker uses shell cache version 150',()=>{
+  assert.match(source,/const CACHE='familychat-shell-150';/);
 });
 
 test('PWA assets satisfy strict CSP without inline styles, scripts or unsafe DOM sinks',()=>{

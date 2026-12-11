@@ -10,6 +10,62 @@ final class ChatPresentation {
     static final String[] REACTION_LABELS={"Curtir","Amei","Rir","Surpresa","Triste","Obrigado"};
     static final int MAX_HISTORY_MESSAGES=500;
     public static final long EDIT_WINDOW_SECONDS=900L;
+    public static final int AVATAR_MAX_BYTES=196608;
+    public static final int AVATAR_MAX_DIMENSION=384;
+    public static final int SCROLL_BOTTOM_THRESHOLD_DP=160;
+    public static final long TYPING_THROTTLE_MS=3000L;
+    public static final long TYPING_IDLE_MS=3500L;
+    private static String[] cleanNames(String[] names){
+        if(names==null||names.length==0)return new String[0];
+        int count=0;
+        for(String n:names)if(n!=null&&!n.trim().isEmpty())count++;
+        if(count==0)return new String[0];
+        String[] out=new String[count];
+        int i=0;
+        for(String n:names)if(n!=null&&!n.trim().isEmpty())out[i++]=n.trim();
+        return out;
+    }
+    private static String joinAction(String[] clean,String verb){
+        if(clean.length==0)return "";
+        if(clean.length==1)return clean[0]+" "+verb;
+        if(clean.length==2)return clean[0]+" e "+clean[1]+" "+verb;
+        return clean[0]+", "+clean[1]+" e mais "+(clean.length-2)+" "+verb;
+    }
+    static String formatTypingSubtitle(String[] typingNames,String[] recordingNames){
+        String[] rec=cleanNames(recordingNames);
+        String[] typ=cleanNames(typingNames);
+        String recStr=joinAction(rec,"gravando áudio...");
+        String typStr=joinAction(typ,"digitando...");
+        if(!recStr.isEmpty()&&!typStr.isEmpty())return recStr+" · "+typStr;
+        return !recStr.isEmpty()?recStr:typStr;
+    }
+    static boolean shouldShowScrollToBottom(int distanceFromBottomPx,int thresholdPx,boolean anchored,int unseenCount){
+        return anchored||unseenCount>0||distanceFromBottomPx>Math.max(0,thresholdPx);
+    }
+    static String formatScrollToBottomLabel(int unseenCount){
+        if(unseenCount<=0)return "↓";
+        if(unseenCount>99)return "↓ 99+";
+        return "↓ "+unseenCount;
+    }
+    static int exifRotationDegrees(int exifOrientation){
+        switch(exifOrientation){
+            case 3:
+            case 4:return 180;
+            case 5:
+            case 6:return 90;
+            case 7:
+            case 8:return 270;
+            default:return 0;
+        }
+    }
+    static boolean exifFlipHorizontal(int exifOrientation){
+        return exifOrientation==2||exifOrientation==4||exifOrientation==5||exifOrientation==7;
+    }
+    static int[] centerCropSquareBounds(int width,int height){
+        if(width<=0||height<=0)return new int[]{0,0,0};
+        int side=Math.min(width,height);
+        return new int[]{(width-side)/2,(height-side)/2,side};
+    }
     static boolean canEditMessage(boolean own,boolean deleted,String mediaKind,long createdEpochSec,long nowEpochSec){
         return own&&!deleted&&!"audio".equals(mediaKind)&&createdEpochSec>0L&&(nowEpochSec-createdEpochSec)<=EDIT_WINDOW_SECONDS;
     }

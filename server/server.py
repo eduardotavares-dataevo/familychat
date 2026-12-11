@@ -22,9 +22,14 @@ from urllib.parse import urlsplit, parse_qs
 
 DB = Path(os.environ.get("FAMILYCHAT_DB", str(Path(__file__).resolve().parent / "data" / "chat.sqlite3")))
 APK = Path(os.environ.get("FAMILYCHAT_APK", str(Path(__file__).resolve().parent.parent / "release" / "familychat.apk")))
-VERSION = "1.4.0"
-VERSION_CODE = 140
+VERSION = "1.5.0"
+VERSION_CODE = 150
 EDIT_WINDOW_SECONDS = 900
+AVATAR_MAX_BYTES = 196608
+TYPING_TTL_SECONDS = 6.0
+AVATAR_PATH = re.compile(r"^/v1/avatar/([1-9][0-9]*)\Z")
+TYPING_LOCK = threading.Lock()
+TYPING = {}
 REACTION_EMOJIS = ("👍", "❤️", "😂", "😮", "😢", "🙏")
 REACTION_ORDER = {e: i for i, e in enumerate(REACTION_EMOJIS)}
 DELETED_BODY = "Mensagem apagada"
@@ -60,6 +65,7 @@ CREATE TABLE IF NOT EXISTS deleted_messages(mid INTEGER PRIMARY KEY REFERENCES m
 CREATE TABLE IF NOT EXISTS edited_messages(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, edited_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS forwarded_messages(mid INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, source_mid INTEGER REFERENCES messages(id) ON DELETE SET NULL);
 CREATE TABLE IF NOT EXISTS pinned_messages(chat_a INTEGER NOT NULL, chat_b INTEGER NOT NULL, mid INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE, pinned_by INTEGER NOT NULL REFERENCES accounts(id), pinned_at INTEGER NOT NULL, PRIMARY KEY(chat_a, chat_b));
+CREATE TABLE IF NOT EXISTS avatars(uid INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, content BLOB NOT NULL, updated INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS push_session ON push_subscriptions(session);
 CREATE INDEX IF NOT EXISTS message_target ON messages(target,id);
 CREATE INDEX IF NOT EXISTS receipt_user ON receipts(uid,mid);
@@ -237,6 +243,45 @@ def integer(value, minimum=0):
     return value
 def chat_key(uid,target):
     return (0,0) if target==0 else (min(uid,target),max(uid,target))
+def _purge_typing_locked(now_mono):
+    for k,(_,exp) in list(TYPING.items()):
+        if exp<=now_mono: TYPING.pop(k,None)
+def set_typing(uid,target,state):
+    ca,cb=chat_key(uid,target)
+    key=(ca,cb,uid)
+    t=time.monotonic()
+    with TYPING_LOCK:
+        _purge_typing_locked(t)
+        if state=="idle":
+            TYPING.pop(key,None)
+            return
+        if len(TYPING)>=1024 and key not in TYPING:
+            oldest=min(TYPING.items(),key=lambda kv:kv[1][1])[0]
+            TYPING.pop(oldest,None)
+        TYPING[key]=(state,t+TYPING_TTL_SECONDS)
+def clear_typing_user(uid):
+    with TYPING_LOCK:
+        for k in [k for k in TYPING if k[2]==uid]:
+            TYPING.pop(k,None)
+def clear_typing_chat(uid,target):
+    ca,cb=chat_key(uid,target)
+    with TYPING_LOCK:
+        TYPING.pop((ca,cb,uid),None)
+def typing_for_chat(c,uid,target):
+    ca,cb=chat_key(uid,target)
+    t=time.monotonic()
+    with TYPING_LOCK:
+        _purge_typing_locked(t)
+        active={u:st for (a,b,u),(st,exp) in TYPING.items() if a==ca and b==cb and u!=uid and exp>t}
+    if not active: return []
+    placeholders=",".join("?" for _ in active)
+    rows=c.execute(f"SELECT id,name FROM accounts WHERE id IN ({placeholders}) AND id NOT IN (SELECT uid FROM disabled_accounts)",tuple(active.keys())).fetchall()
+    out=[{"uid":r["id"],"name":r["name"],"state":active[r["id"]]} for r in rows]
+    out.sort(key=lambda x:(x["name"].casefold(),x["uid"]))
+    return out
+def avatar_updated_for(c,target_uid):
+    row=c.execute("SELECT updated FROM avatars WHERE uid=?",(target_uid,)).fetchone()
+    return int(row["updated"]) if row is not None else 0
 def pinned_for_chat(c,uid,target):
     ca,cb=chat_key(uid,target)
     row=c.execute("""SELECT pm.mid AS id,m.sender,a.name AS sender_name,m.body,
@@ -321,7 +366,7 @@ def message_page(c,uid,target,anchor=None,before=None,page_size=100):
     if has_more: raw=raw[-page_size:]
     return raw,has_more
 def conversations(c,uid):
-    contacts=[{"id":0,"name":"Família"}]+[dict(r) for r in c.execute("SELECT id,name FROM accounts WHERE id!=? AND id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY name",(uid,))]
+    contacts=[{"id":0,"name":"Família","avatar_updated":0}]+[dict(r) for r in c.execute("SELECT a.id,a.name,COALESCE(av.updated,0) AS avatar_updated FROM accounts a LEFT JOIN avatars av ON av.uid=a.id WHERE a.id!=? AND a.id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY a.name",(uid,))]
     for contact in contacts:
         target=contact["id"]
         if target==0:
@@ -359,6 +404,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options","nosniff")
         if getattr(self,"web_cookie",None) is not None:
             self.send_header("Set-Cookie",self.web_cookie)
+        self.end_headers()
+        self.wfile.write(content)
+    def send_binary(self,status,mime,content):
+        self.send_response(status)
+        self.send_header("Content-Type",mime)
+        self.send_header("Content-Length",str(len(content)))
+        self.send_header("Cache-Control","private, no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
         self.end_headers()
         self.wfile.write(content)
     def download(self):
@@ -479,6 +532,16 @@ class Handler(BaseHTTPRequestHandler):
             with db() as c:
                 uid=self.auth(c)
             require(allow("api:"+str(uid),240,60),429,"Muitas solicitações")
+            m_avatar=AVATAR_PATH.fullmatch(path) if method=="GET" else None
+            if m_avatar is not None:
+                target_uid=integer(int(m_avatar.group(1)),1)
+                with db() as c:
+                    self.auth(c)
+                    row=c.execute("""SELECT av.content FROM avatars av
+                        JOIN accounts a ON a.id=av.uid
+                        WHERE av.uid=? AND av.uid NOT IN (SELECT uid FROM disabled_accounts)""",(target_uid,)).fetchone()
+                require(row is not None,404,"Avatar indisponível")
+                return self.send_binary(200,"image/jpeg",row["content"])
             if path=="/v1/events" and method=="GET":
                 # Deliver only events for this user; bounded long polling, no background tracking.
                 query=parse_qs(urlsplit(self.path).query)
@@ -495,12 +558,44 @@ class Handler(BaseHTTPRequestHandler):
                         if rows or time.monotonic()>=deadline:
                             return self.send_json(200,{"events":[dict(r) for r in rows]})
                     with WAKE: WAKE.wait(timeout=min(1,max(0,deadline-time.monotonic())))
-            data=self.body(1500000 if path=="/v1/send" else 65536 if path=="/v1/edit" else 16384) if method=="POST" else {}
+            data=self.body(1500000 if path=="/v1/send" else 300000 if path=="/v1/avatar" else 65536 if path=="/v1/edit" else 16384) if method=="POST" else {}
             notify_new_mid=None
+            clear_typing_target=None
+            clear_typing_uid=None
             with db() as c:
                 self.auth(c)
                 if path=="/v1/me" and method=="GET":
-                    result={"admin":is_admin(c,uid),"uid":uid}
+                    me_row=c.execute("SELECT name FROM accounts WHERE id=?",(uid,)).fetchone()
+                    result={"admin":is_admin(c,uid),"uid":uid,"name":me_row["name"] if me_row else "","avatar_updated":avatar_updated_for(c,uid)}
+                elif path=="/v1/avatar" and method=="POST":
+                    require(allow("avatar:"+str(uid),20,3600),429,"Aguarde antes de alterar a foto novamente")
+                    raw_b64=data.get("data")
+                    c.execute("BEGIN IMMEDIATE")
+                    self.auth(c)
+                    if raw_b64 is None or raw_b64=="":
+                        c.execute("DELETE FROM avatars WHERE uid=?",(uid,))
+                        result={"ok":True,"avatar_updated":0}
+                    else:
+                        require(isinstance(raw_b64,str),400,"Foto de perfil inválida")
+                        try: raw=base64.b64decode(raw_b64,validate=True)
+                        except (ValueError,binascii.Error): raise Problem(400,"Foto de perfil inválida")
+                        require(len(raw)>0,400,"Foto de perfil inválida")
+                        require(len(raw)<=AVATAR_MAX_BYTES,413,"Foto de perfil excede 192 KB")
+                        require(raw.startswith(b"\xff\xd8\xff") and raw.endswith(b"\xff\xd9"),400,"Formato de imagem inválido")
+                        prev_row=c.execute("SELECT updated FROM avatars WHERE uid=?",(uid,)).fetchone()
+                        prev=prev_row["updated"] if prev_row is not None else None
+                        ts=max(now(),(prev+1) if prev is not None else 0)
+                        c.execute("INSERT INTO avatars(uid,content,updated) VALUES(?,?,?) ON CONFLICT(uid) DO UPDATE SET content=excluded.content,updated=excluded.updated",(uid,raw,ts))
+                        result={"ok":True,"avatar_updated":ts}
+                elif path=="/v1/typing" and method=="POST":
+                    require(allow("typing:"+str(uid),120,60),429,"Muitas solicitações")
+                    target=integer(data.get("target"))
+                    state=data.get("state")
+                    require(target!=uid and state in ("typing","recording","idle"),400,"Dados inválidos")
+                    if target>0:
+                        require(c.execute("SELECT 1 FROM accounts WHERE id=? AND id NOT IN (SELECT uid FROM disabled_accounts)",(target,)).fetchone() is not None,404,"Contato não encontrado")
+                    set_typing(uid,target,state)
+                    result={"ok":True}
                 elif path=="/v1/unread" and method=="GET":
                     result={"unread":unread_count(c,uid)}
                 elif path=="/v1/push/key" and method=="GET":
@@ -581,11 +676,12 @@ class Handler(BaseHTTPRequestHandler):
                             c.execute("INSERT OR IGNORE INTO disabled_accounts VALUES(?)",(member,))
                             c.execute("DELETE FROM sessions WHERE uid=?",(member,))
                             c.execute("DELETE FROM recovery_codes WHERE uid=?",(member,))
+                            clear_typing_uid=member
                         else: c.execute("DELETE FROM disabled_accounts WHERE uid=?",(member,))
                         result={"ok":True}
                     else: raise Problem(404,"Rota não encontrada")
                 elif path=="/v1/people" and method=="GET":
-                    result={"people":[dict(r) for r in c.execute("SELECT id,name FROM accounts WHERE id!=? AND id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY name",(uid,))]}
+                    result={"people":[dict(r) for r in c.execute("SELECT a.id,a.name,COALESCE(av.updated,0) AS avatar_updated FROM accounts a LEFT JOIN avatars av ON av.uid=a.id WHERE a.id!=? AND a.id NOT IN (SELECT uid FROM disabled_accounts) ORDER BY a.name",(uid,))]}
                 elif path=="/v1/conversations" and method=="GET":
                     result={"conversations":conversations(c,uid),"unread":unread_count(c,uid)}
                 elif path=="/v1/pending-replies" and method=="GET":
@@ -629,18 +725,20 @@ class Handler(BaseHTTPRequestHandler):
                     anchor=data.get("anchor")
                     before=data.get("before")
                     require(not (anchor is not None and before is not None),400,"Parâmetros inválidos")
+                    chat_typing=typing_for_chat(c,uid,target)
+                    chat_avatar=0 if target==0 else avatar_updated_for(c,target)
                     if before is not None:
                         before=integer(before,1)
                         msgs,has_more=message_page(c,uid,target,before=before,page_size=50)
-                        result={"messages":msgs,"has_more":has_more,"pinned":pinned_for_chat(c,uid,target)}
+                        result={"messages":msgs,"has_more":has_more,"pinned":pinned_for_chat(c,uid,target),"typing":chat_typing,"avatar_updated":chat_avatar}
                     elif anchor is None:
                         msgs,has_more=message_page(c,uid,target,page_size=100)
-                        result={"messages":msgs,"has_more":has_more,"pinned":pinned_for_chat(c,uid,target)}
+                        result={"messages":msgs,"has_more":has_more,"pinned":pinned_for_chat(c,uid,target),"typing":chat_typing,"avatar_updated":chat_avatar}
                     else:
                         anchor=integer(anchor,1)
                         older,has_more=message_page(c,uid,target,anchor=anchor,page_size=50)
                         require(older and older[-1]["id"]==anchor,404,"Mensagem indisponível nesta conversa")
-                        result={"messages":older+message_rows(c,uid,target,anchor=anchor,newer=True,limit=50),"has_more":has_more,"pinned":pinned_for_chat(c,uid,target)}
+                        result={"messages":older+message_rows(c,uid,target,anchor=anchor,newer=True,limit=50),"has_more":has_more,"pinned":pinned_for_chat(c,uid,target),"typing":chat_typing,"avatar_updated":chat_avatar}
                 elif path=="/v1/react" and method=="POST":
                     require(allow("react:"+str(uid),120,60),429,"Muitas solicitações")
                     mid=integer(data.get("id"),1)
@@ -879,6 +977,7 @@ class Handler(BaseHTTPRequestHandler):
                     c.executemany("INSERT INTO receipts(mid,uid) VALUES(?,?)",[(mid,r) for r in recipients])
                     if reply is not None and parent["sender"]!=uid: c.execute("UPDATE receipts SET replied=CASE WHEN replied=0 THEN ? ELSE replied END,seen=MAX(seen,?),delivered=MAX(delivered,?) WHERE uid=? AND mid=?",(now(),now(),now(),uid,reply))
                     result={"id":mid}
+                    clear_typing_target=target
                 elif path=="/v1/logout" and method=="POST":
                     c.execute("BEGIN IMMEDIATE")
                     self.auth(c)
@@ -886,7 +985,12 @@ class Handler(BaseHTTPRequestHandler):
                     if self.headers.get("X-FamilyChat-Web")=="1":
                         self.web_cookie="__Secure-familychat=; Path=/v1; Secure; HttpOnly; SameSite=Strict; Max-Age=0"
                     result={"ok":True}
+                    clear_typing_uid=uid
                 else: raise Problem(404,"Rota não encontrada")
+            if clear_typing_target is not None:
+                clear_typing_chat(uid,clear_typing_target)
+            if clear_typing_uid is not None:
+                clear_typing_user(clear_typing_uid)
             if path=="/v1/send" or notify_new_mid is not None:
                 with WAKE: WAKE.notify_all()
                 try: PUSH_QUEUE.put_nowait(notify_new_mid if notify_new_mid is not None else result["id"])

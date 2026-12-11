@@ -2,6 +2,21 @@
 
 Este histórico resume as melhorias e correções de cada versão publicada. Os detalhes técnicos de testes e implantação estão em [docs/OPERACAO.md](docs/OPERACAO.md).
 
+## [1.5.0] - 2026-12-11
+
+- **Novidades (Fotos, perfil, fluidez e layout em telas grandes — Android e PWA):**
+  - **Tirar foto direto da câmera:** ao tocar no botão `+` da conversa, agora há escolha direta entre **Tirar foto** e **Escolher da galeria**, reaproveitando a prévia com legenda opcional e a compressão automática (com correção de orientação EXIF e remoção de metadados como localização no Android e no PWA), sem exigir permissão `CAMERA` no Android.
+  - **Foto de perfil privada da família:** cada integrante pode definir, trocar ou remover sua própria foto de perfil em **Configurações** (recorte quadrado, até 192 KB em JPEG), substituindo as iniciais na lista de conversas, no cabeçalho do chat individual e nas configurações, com retorno automático às iniciais quando não houver foto e download estritamente autenticado (nunca público).
+  - **Aviso discreto de "digitando..." e "gravando áudio...":** o subtítulo da conversa mostra em tempo real quando outro familiar está digitando ou gravando uma mensagem de voz (em estado efêmero em memória no servidor, sem gravar no banco e sem gerar notificações push).
+  - **Botão flutuante `↓` de novas mensagens:** ao rolar para cima lendo mensagens antigas (ou ao abrir uma busca/citação), aparece um botão flutuante `↓` no canto inferior direito que conta novas mensagens recebidas (`↓ 2`, até `↓ 99+`) sem roubar a posição de leitura e retorna suavemente ao final da conversa ao tocar.
+  - **Centralização em telas grandes (desktop e tablet):** os campos de entrada (Entrar, Tenho um convite, Esqueci minha senha), configurações, lista de conversas e chat agora ficam centralizados com largura confortável em monitores e tablets largos no PWA e no Android, preservando o aproveitamento total da tela em celulares.
+- **Segurança, compatibilidade e melhorias:**
+  - Esquema SQLite evoluído apenas com a tabela satélite `avatars`, sem `ALTER TABLE` em tabelas existentes, preservando compatibilidade com clientes anteriores e reversão segura para a 1.4.0.
+  - No Android, captura de foto implementada com `CaptureProvider` interno (zero dependências externas e zero novas permissões no `AndroidManifest.xml`), limpeza automática de arquivos temporários e cache de avatares limpo ao encerrar sessão.
+  - No PWA (`familychat-shell-150`), mantida a política CSP estrita (zero estilos/scripts inline ou `innerHTML`) e carregamento autenticado de avatares via `blob:` URL com revogação de memória ao trocar conta ou foto.
+- **Validação:** 29 testes Python (incluindo upload/download/remoção privada de avatar, limites/validação JPEG, backup/chaves estrangeiras e isolamento/TTL/limpeza de `typing` sem push), testes do Service Worker (`familychat-shell-150`) e auditoria estática de CSP estrita, 163 verificações Java puras (`ReminderPolicyTest`, `SyncPolicyTest`, `ChatPresentationTest`), sintaxe JavaScript, validação ponta a ponta no navegador com banco isolado sob CSP estrita (centralização em tela grande, seletor câmera/galeria, privacidade `401` do avatar sem header web, `typing` e botão flutuante `↓` sem pular scroll, 0 erros JS/CSP/HTTP 500), compilação e lint de release (0 erros); APK assinado com o certificado original, backup pré-publicação verificado e todos os arquivos publicados conferidos byte a byte via HTTPS.
+- **Limitações e pendências:** validação física em iPhone/Safari e Android (câmera direta, foto de perfil, digitando/gravando, botão flutuante, controle de mensagens, deslizar para responder, reações, exclusão, paginação, zoom, salvar fotos, gravação M4A, Web Push, emblema e cartão central) pendente; criptografia ponta a ponta ainda não implementada.
+
 ## [1.4.0] - 2026-12-11
 
 - **Novidades (Controle de mensagens — Android e PWA):**

@@ -62,4 +62,23 @@ final class Api {
             if(status!=200)throw new Failure(status,r.optString("error","Servidor indisponível"));return r;
         }finally{h.disconnect();}
     }
+    static byte[] callBytes(Context c,String path,String session) throws Exception {
+        URL url=new URL(endpoint(c)+path);if(!"https".equals(url.getProtocol()))throw new IOException("HTTPS obrigatório");
+        HttpsURLConnection h=(HttpsURLConnection)url.openConnection();
+        h.setInstanceFollowRedirects(false);h.setConnectTimeout(10000);h.setReadTimeout(20000);
+        h.setRequestProperty("Accept","image/jpeg");
+        if(session==null||session.isEmpty())throw new Failure(401,"Entre novamente");
+        h.setRequestProperty("Authorization","Bearer "+session);
+        try{
+            int status=h.getResponseCode();InputStream in=status>=400?h.getErrorStream():h.getInputStream();
+            ByteArrayOutputStream out=new ByteArrayOutputStream();
+            if(in!=null)try(InputStream s=in){byte[] b=new byte[8192];int n;while((n=s.read(b))!=-1){out.write(b,0,n);if(out.size()>262144)throw new IOException("Resposta grande demais");}}
+            if(status!=200){
+                String msg="Servidor indisponível";
+                try{msg=new JSONObject(out.toString("UTF-8")).optString("error",msg);}catch(Exception ignored){}
+                throw new Failure(status,msg);
+            }
+            return out.toByteArray();
+        }finally{h.disconnect();}
+    }
 }

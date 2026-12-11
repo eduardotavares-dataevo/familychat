@@ -12,5 +12,10 @@
         <service android:name=".MessageService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Private family messaging, user-enabled incoming message connection and dismissible alerts"/>
         </service>
+        <provider
+            android:name=".CaptureProvider"
+            android:authorities="${applicationId}.capture"
+            android:exported="false"
+            android:grantUriPermissions="true"/>
     </application>
 </manifest>
